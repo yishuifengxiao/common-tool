@@ -3,15 +3,18 @@ package com.yishuifengxiao.common.tool.smartcard;
 import com.yishuifengxiao.common.tool.exception.UncheckedException;
 import com.yishuifengxiao.common.tool.lang.Hex;
 import com.yishuifengxiao.common.tool.lang.TLV;
+import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 
 import javax.smartcardio.CardChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * eSIM ES10a / ES10b / ES10c 功能封装工具类（基于 SGP.22 v3.1 标准）。
@@ -136,7 +139,12 @@ public class Es10Util {
      * <p>响应：{@code EuiccConfiguredAddressesResponse ::= [60] SEQUENCE {
      * defaultDpAddress UTF8String OPTIONAL, rootDsAddress UTF8String }}。</p>
      *
-     * @return 包含 defaultDpAddress（可能为 null）与 rootDsAddress 的结果
+     * @return 包含 defaultDpAddress（可能为 null）、rootDsAddress 与原始响应节点的结果；
+     * {@code getTlvNode()} 返回 {@code BF3C} 最外层节点，{@code getTlvNode().tlvVal()}
+     * 为完整的 {@code EuiccConfiguredAddressesResponse} TLV.
+     * 例如:(defaultDpAddress=consumer.rsp.world, defaultDpAddressHex=636F6E73756D65722E7273702E776F726C64,
+     * rootDsAddress=lpa.ds.gsma.com, rootDsAddressHex=6C70612E64732E67736D612E636F6D,
+     * tlvNode=TlvNode[tag=BF3C, value=8012636F6E73756D65722E7273702E776F726C64810F6C70612E64732E67736D612E636F6D])
      */
     public EuiccConfiguredAddresses getEuiccConfiguredAddresses() {
         CardChannel channel = currentChannel();
@@ -155,7 +163,8 @@ public class Es10Util {
      * euiccChallenge OCTET STRING }}。euiccChallenge 为 16 字节随机数（32 个 hex 字符）。</p>
      *
      * @return euiccChallenge 的 OCTET STRING 节点；{@code value()} 为 challenge hex，
-     *         {@code tlvVal()} 为包含 {@code 04} 标签的完整 TLV
+     * {@code tlvVal()} 为包含 {@code 04} 标签的完整 TLV.
+     * 例如 TlvNode[tag=80, value=41D3C72580D1187DF8BD66A863F20CC7]
      * @throws UncheckedException 响应为空、结构不符或 euiccChallenge 字段非法
      */
     public TLV.TlvNode getEuiccChallenge() {
@@ -170,10 +179,75 @@ public class Es10Util {
      * <p>请求 ASN.1 为空：{@code BF2000}。</p>
      *
      * @return {@code EUICCInfo1} 的最外层节点；{@code value()} 为内容 hex，
-     *         {@code tlvVal()} 为以 {@code BF20} 开头的完整 DER TLV
+     * {@code tlvVal()} 为以 {@code BF20} 开头的完整 DER TLV.
+     * 例如 TlvNode[tag=BF20, value=8203020500A916041481370F5125D0B1D408D4C3B232E6D25E795BEBFBAA16041481370F5125D0B1D408D4C3B232E6D25E795BEBFB]。
+     * 注意TlvNode的TLV数据才算是EUICCInfo1
+     *
      */
     public TLV.TlvNode getEuiccInfo1() {
         return executeExpectingTag("BF2000", "BF20", "GetEUICCInfo1");
+    }
+
+    /**
+     * 从 {@code EUICCInfo1} 中提取 {@code euiccCiPKIdListForVerification}（标签 {@code A9}）。
+     *
+     * <p><b>标准依据</b>：SGP.22 v3.1 定义 {@code EUICCInfo1 ::= [32] SEQUENCE {
+     * eUICCProfileVersion [2] SEQUENCE { ... },
+     * euiccCiPKIdListForVerification [9] SEQUENCE OF OCTET STRING OPTIONAL,
+     * euiccCiPKIdListForSigning [10] SEQUENCE OF OCTET STRING OPTIONAL, ... }}。</p>
+     *
+     * <p>本方法先调用 {@link #getEuiccInfo1()} 获取最新的 {@code EUICCInfo1}，
+     * 再从其同层字段中取出 {@code A9} 对应的值（一个 SEQUENCE），
+     * 最后遍历其中每个 {@code OCTET STRING}（标签 {@code 04}）并包装为 {@link TLV.TlvNode}。</p>
+     *
+     * @return 每个 {@code OCTET STRING} 的 TLV 节点列表；
+     * 若 eUICC 未配置该字段或 SEQUENCE 为空则返回 {@link Collections#emptyList()}.
+     * 例如[TlvNode[tag=04, value=81370F5125D0B1D408D4C3B232E6D25E795BEBFB]]
+     * @see #euiccCiPKIdListForSigning()
+     */
+    public List<TLV.TlvNode> euiccCiPKIdListForVerification() {
+        TLV.TlvNode euiccInfo1 = this.getEuiccInfo1();
+        TLV.TlvResult tlvResult = TLV.extractValsOnSameLevel(euiccInfo1.value(), "82", "A9", "AA");
+        String euiccCiPKIdListForVerification = tlvResult.getVal("A9");
+        if (StringUtils.isBlank(euiccCiPKIdListForVerification)) {
+            return Collections.emptyList();
+        }
+        List<String> list = TLV.extractValsLoop("04", euiccCiPKIdListForVerification);
+        if (null == list || list.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return list.stream().map(s -> new TLV.TlvNode("04", s)).collect(Collectors.toList());
+    }
+
+    /**
+     * 从 {@code EUICCInfo1} 中提取 {@code euiccCiPKIdListForSigning}（标签 {@code AA}）。
+     *
+     * <p><b>标准依据</b>：SGP.22 v3.1 定义 {@code EUICCInfo1 ::= [32] SEQUENCE {
+     * eUICCProfileVersion [2] SEQUENCE { ... },
+     * euiccCiPKIdListForVerification [9] SEQUENCE OF OCTET STRING OPTIONAL,
+     * euiccCiPKIdListForSigning [10] SEQUENCE OF OCTET STRING OPTIONAL, ... }}。</p>
+     *
+     * <p>本方法先调用 {@link #getEuiccInfo1()} 获取最新的 {@code EUICCInfo1}，
+     * 再从其同层字段中取出 {@code AA} 对应的值（一个 SEQUENCE），
+     * 最后遍历其中每个 {@code OCTET STRING}（标签 {@code 04}）并包装为 {@link TLV.TlvNode}。</p>
+     *
+     * @return 每个 {@code OCTET STRING} 的 TLV 节点列表；
+     * 若 eUICC 未配置该字段或 SEQUENCE 为空则返回 {@link Collections#emptyList()}。
+     * 例如[TlvNode[tag=04, value=81370F5125D0B1D408D4C3B232E6D25E795BEBFB]]
+     * @see #euiccCiPKIdListForVerification()
+     */
+    public List<TLV.TlvNode> euiccCiPKIdListForSigning() {
+        TLV.TlvNode euiccInfo1 = this.getEuiccInfo1();
+        TLV.TlvResult tlvResult = TLV.extractValsOnSameLevel(euiccInfo1.value(), "82", "A9", "AA");
+        String euiccCiPKIdListForSigning = tlvResult.getVal("AA");
+        if (StringUtils.isBlank(euiccCiPKIdListForSigning)) {
+            return Collections.emptyList();
+        }
+        List<String> list = TLV.extractValsLoop("04", euiccCiPKIdListForSigning);
+        if (null == list || list.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return list.stream().map(s -> new TLV.TlvNode("04", s)).collect(Collectors.toList());
     }
 
     /**
@@ -186,7 +260,9 @@ public class Es10Util {
      * euiccFirmwareVer、extCardResource、uiccCapability、ts102241Version 等字段。</p>
      *
      * @return {@code EUICCInfo2} 的最外层节点；{@code value()} 为内容 hex，
-     *         {@code tlvVal()} 为以 {@code BF22} 开头的完整 DER TLV
+     * {@code tlvVal()} 为以 {@code BF22} 开头的完整 DER TLV。
+     * 例如TlvNode[tag=BF22, value=810302030182030205008303260618840D810105820400031080830223B58505007FB6F3C1860311020087030203008802029CA916041481370F5125D0B1D408D4C3B232E6D25E795BEBFBAA16041481370F5125D0B1D408D4C3B232E6D25E795BEBFB9902064004030201000C0D4B4E2D444E2D55502D30333237AF050403030301]。
+     * 注意TlvNode的TLV数据才算是EUICCInfo2
      */
     public TLV.TlvNode getEuiccInfo2() {
         return executeExpectingTag("BF2200", "BF22", "GetEUICCInfo2");
@@ -207,49 +283,57 @@ public class Es10Util {
      * }}。</p>
      *
      * @return {@code RetrieveNotificationsListResponse} 的最外层节点；{@code value()} 为内容 hex，
-     *         {@code tlvVal()} 为以 {@code BF2B} 开头的完整 DER TLV
+     * {@code tlvVal()} 为以 {@code BF2B} 开头的完整 DER TLV.
+     * 例如TlvNode[tag=BF2B, value=A000]。
+     * 注意：完整的TLV数据才是RetrieveNotificationsListResponse
      */
     public TLV.TlvNode retrieveNotificationsList() {
         return executeExpectingTag("BF2B00", "BF2B", "RetrieveNotificationsList");
     }
 
+
     /**
-     * 从 {@code RetrieveNotificationsListResponse} 原始数据中提取所有
-     * {@code PendingNotification} 的 {@code seqNumber}。
+     * 从待处理通知的 DER TLV 十六进制串中提取通知序号 {@code seqNumber}。
      *
-     * <p><b>标准依据</b>：SGP.22 定义 {@code NotificationMetadata ::= [47] SEQUENCE {
-     * -- Tag 'BF2F' seqNumber [0] INTEGER, ... }}。因此 {@code seqNumber} 是
-     * {@code NotificationMetadata} 中的 {@code [0] INTEGER}（标签 {@code 80}）。
-     * {@code PendingNotification} 可能是 {@code profileInstallationResult}（标签 {@code BF37}）
-     * 或 {@code otherSignedNotification}，本方法递归查找其中的 {@code NotificationMetadata}
-     * 后再取其子节点。</p>
+     * <p>支持两种封装形式：</p>
+     * <ul>
+     *     <li>以 {@code 30}（通用 SEQUENCE，即 {@code PendingNotificationList}）开头：
+     *         按 {@code 30 -> BF2F(NotificationMetadata) -> 80([0] seqNumber)} 逐层提取。</li>
+     *     <li>以 {@code BF37}（单条 {@code PendingNotification}）开头：
+     *         按 {@code BF37 -> BF27 -> BF2F -> 80} 提取，其中 {@code BF27} 层先在同层定位
+     *         {@code BF2F} 再取其内部 {@code 80}，避免把同层的其他 {@code [0]} 字段
+     *         （如 transactionId）误当成 seqNumber。</li>
+     * </ul>
      *
-     * <p><b>为什么不能收集所有 tag {@code 80}</b>：通知体内除 seqNumber 外还存在其他
-     * {@code [0]} 字段（如 {@code profileInstallationResultData} 中的 {@code transactionId [0]}），
-     * 签名 {@code OCTET STRING} 的原始字节也可能偶然出现 {@code 80} 模式。因此本方法
-     * 只从 {@code BF2F} 的直接子节点取序号，并且只对构造类型节点递归。</p>
+     * <p>提取到的值按十进制解析为 {@code Integer}；输入为空、格式不匹配或未命中对应路径时
+     * 返回 {@code null}。</p>
      *
-     * @param responseData hex 数据，可包含外层 {@code BF2B}
-     * @return {@code seqNumber} 列表；解析失败或无通知时返回空列表
+     * @param pendingNotificationHex 待解析的 DER TLV 十六进制串，大小写不敏感
+     * @return 通知序号 {@code seqNumber}；无法解析时返回 {@code null}
      */
-    public static List<Integer> extractSeqNumbers(String responseData) {
-        if (null == responseData || responseData.isEmpty()) {
-            return Collections.emptyList();
+    public static Integer extractSeqNumbers(String pendingNotificationHex) {
+        if (null == pendingNotificationHex || pendingNotificationHex.isEmpty()) {
+            return null;
         }
-        try {
-            TLV.TlvResult top = TLV.parseTopLevelTlv(responseData);
-            if (!top.isSuccess() || top.nodes().isEmpty()) {
-                return Collections.emptyList();
+        if (StringUtils.startsWithIgnoreCase(pendingNotificationHex, "30")) {
+            // 路径：30(SEQUENCE) -> BF2F(NotificationMetadata) -> 80([0] seqNumber)
+            TLV.TlvResult tlvResult = TLV.extractValsRecursive(pendingNotificationHex, "30", "BF2F", "80");
+            if (null != tlvResult && StringUtils.isNotBlank(tlvResult.getVal())) {
+                return Integer.parseInt(tlvResult.getVal());
             }
-            List<Integer> result = new ArrayList<>();
-            for (TLV.TlvNode node : top.nodes()) {
-                collectSeqNumbersRecursive(node, result);
+        } else if (StringUtils.startsWithIgnoreCase(pendingNotificationHex, "BF37")) {
+            // 路径：BF37(PendingNotification) -> BF27 -> BF2F(NotificationMetadata) -> 80([0] seqNumber)
+            // 在 BF27 层先定位 BF2F，再取其中的 80，避免误取同层其他 [0] 字段
+            TLV.TlvResult tlvResult = TLV.extractValsRecursive(pendingNotificationHex, "BF37", "BF27");
+            tlvResult = TLV.extractValsOnSameLevel(tlvResult.getVal("BF27"), "80", "BF2F");
+            String val = TLV.extractVal("80", tlvResult.getVal("BF2F"));
+            if (StringUtils.isNotBlank(val)) {
+                return Integer.parseInt(val);
             }
-            return result;
-        } catch (Exception e) {
-            log.warn("提取 seqNumber 时解析 TLV 失败", e);
-            return Collections.emptyList();
         }
+
+        return null;
+
     }
 
     /**
@@ -290,11 +374,8 @@ public class Es10Util {
      * @return {@code resetResult}（0=ok，1=nothingToDelete，5=catBusy，104=ecallActive，127=undefinedError）
      * @see #euiccMemoryReset(boolean, boolean, boolean, EuiccSpecVersion)
      */
-    public int euiccMemoryReset(boolean deleteOperationalProfiles,
-                                boolean deleteFieldLoadedTestProfiles,
-                                boolean resetDefaultSmdpAddress) {
-        return euiccMemoryReset(deleteOperationalProfiles, deleteFieldLoadedTestProfiles,
-                resetDefaultSmdpAddress, EuiccSpecVersion.V3_1);
+    public int euiccMemoryReset(boolean deleteOperationalProfiles, boolean deleteFieldLoadedTestProfiles, boolean resetDefaultSmdpAddress) {
+        return euiccMemoryReset(deleteOperationalProfiles, deleteFieldLoadedTestProfiles, resetDefaultSmdpAddress, EuiccSpecVersion.V3_1);
     }
 
     /**
@@ -321,10 +402,7 @@ public class Es10Util {
      * @return {@code resetResult}（0=ok，1=nothingToDelete，5=catBusy，104=ecallActive，127=undefinedError）
      * @throws UncheckedException 版本为 {@code null}、命令执行失败或响应结构不符
      */
-    public int euiccMemoryReset(boolean deleteOperationalProfiles,
-                                boolean deleteFieldLoadedTestProfiles,
-                                boolean resetDefaultSmdpAddress,
-                                EuiccSpecVersion version) {
+    public int euiccMemoryReset(boolean deleteOperationalProfiles, boolean deleteFieldLoadedTestProfiles, boolean resetDefaultSmdpAddress, EuiccSpecVersion version) {
         if (null == version) {
             throw new UncheckedException("eUICC 规范版本不能为空");
         }
@@ -356,7 +434,9 @@ public class Es10Util {
      * <p>请求 ASN.1 为空，标签 {@code BF43}：{@code BF4300}。</p>
      *
      * @return {@code GetRatResponse} 的最外层节点；{@code value()} 为内容 hex，
-     *         {@code tlvVal()} 为以 {@code BF43} 开头的完整 DER TLV
+     * {@code tlvVal()} 为以 {@code BF43} 开头的完整 DER TLV.
+     * 例如TlvNode[tag=BF43, value=A016301480020560A10B30098003EEEEEE81008200820100]。
+     * 注意：完整的TLV数据才是GetRatResponse
      */
     public TLV.TlvNode getRat() {
         return executeExpectingTag("BF4300", "BF43", "GetRAT");
@@ -375,7 +455,8 @@ public class Es10Util {
      * 并返回 {@code null}，不抛出异常。</p>
      *
      * @return EID 的 {@code 5A} 节点；{@code value()} 为 32 个 hex 字符的 EID，
-     *         {@code tlvVal()} 为完整 EID TLV；获取或解析失败返回 {@code null}
+     * {@code tlvVal()} 为完整 EID TLV；获取或解析失败返回 {@code null}.
+     * 例如 TlvNode[tag=5A,value=89044045930000000000002273033000]
      */
     public TLV.TlvNode getEid() {
         try {
@@ -411,8 +492,7 @@ public class Es10Util {
             throw new UncheckedException("ES10 请求数据长度超过单字节 Lc 上限(255): " + lc);
         }
 
-        String apdu = String.format("%02X%02X%02X%02X%02X%s",
-                cla, STORE_DATA_INS, STORE_DATA_P1, STORE_DATA_P2, lc, requestDataHex);
+        String apdu = String.format("%02X%02X%02X%02X%02X%s", cla, STORE_DATA_INS, STORE_DATA_P1, STORE_DATA_P2, lc, requestDataHex);
 
         SmartCard.ApduResult result = this.smartCard.transmitInChannel(channel, apdu, true);
         if (!result.isSuccess()) {
@@ -420,10 +500,7 @@ public class Es10Util {
                 // 6A82 通常表示 ISD-R 已不在当前通道，复位标记后下次调用会重新 SELECT
                 this.smartCard.resetIsrSelection();
             }
-            throw new UncheckedException(
-                    "ES10 命令执行失败，SW=" + result.swHex()
-                            + "，请求=" + requestDataHex
-                            + "，响应=" + result.getData());
+            throw new UncheckedException("ES10 命令执行失败，SW=" + result.swHex() + "，请求=" + requestDataHex + "，响应=" + result.getData());
         }
         String data = result.getData();
         return null == data ? "" : data;
@@ -491,31 +568,12 @@ public class Es10Util {
         if (!"BF3C".equalsIgnoreCase(root.tag())) {
             throw new UncheckedException("GetEuiccConfiguredAddresses 响应标签不是 BF3C: " + root.tag());
         }
-        TLV.TlvResult children = root.children();
-        if (!children.isSuccess()) {
-            throw new UncheckedException("GetEuiccConfiguredAddresses 响应子 TLV 解析失败");
-        }
-        List<String> addresses = new ArrayList<>();
-        for (TLV.TlvNode node : children.nodes()) {
-            if (TAG_UTF8STRING.equalsIgnoreCase(node.tag())) {
-                addresses.add(decodeUtf8(node.value()));
-            }
-        }
-        String defaultDpAddress = null;
-        String rootDsAddress;
-        if (addresses.size() >= 2) {
-            // 空 UTF8String 视为未配置，与 getter 的 null 契约保持一致
-            String first = addresses.get(0);
-            defaultDpAddress = first.isEmpty() ? null : first;
-            rootDsAddress = addresses.get(1);
-        } else if (addresses.size() == 1) {
-            // 单一 UTF8String 只能是 rootDsAddress（defaultDpAddress 为 OPTIONAL 且在前）
-            rootDsAddress = addresses.get(0);
-        } else {
-            throw new UncheckedException(
-                    "GetEuiccConfiguredAddresses 响应未包含任何 UTF8String 字段: " + responseData);
-        }
-        return new EuiccConfiguredAddresses(defaultDpAddress, rootDsAddress);
+        TLV.TlvResult tlvResult = TLV.extractValsOnSameLevel(root.value(), "80", "81");
+        String defaultDpAddressHex = tlvResult.getVal("80");
+        String rootDsAddressHex = tlvResult.getVal("81");
+        String defaultDpAddress = StringUtils.isBlank(defaultDpAddressHex) ? null : Hex.hexToUtf8(defaultDpAddressHex);
+        String rootDsAddress = StringUtils.isBlank(rootDsAddressHex) ? null : Hex.hexToUtf8(rootDsAddressHex);
+        return new EuiccConfiguredAddresses(defaultDpAddress, defaultDpAddressHex, rootDsAddress, rootDsAddressHex, root);
     }
 
     /**
@@ -544,10 +602,6 @@ public class Es10Util {
             throw new UncheckedException("GetEUICCChallenge 响应缺少 euiccChallenge 字段: " + responseData);
         }
         TLV.TlvNode challengeNode = children.nodes().get(0);
-        if (!TAG_OCTET_STRING.equalsIgnoreCase(challengeNode.tag())) {
-            throw new UncheckedException(
-                    "GetEUICCChallenge 响应 euiccChallenge 字段不是 OCTET STRING: " + challengeNode.tag());
-        }
         return challengeNode;
     }
 
@@ -576,8 +630,7 @@ public class Es10Util {
         }
         TLV.TlvNode statusNode = children.nodes().get(0);
         if (!TAG_INTEGER.equalsIgnoreCase(statusNode.tag())) {
-            throw new UncheckedException(
-                    opName + " 响应状态字段不是 INTEGER: " + statusNode.tag());
+            throw new UncheckedException(opName + " 响应状态字段不是 INTEGER: " + statusNode.tag());
         }
         return parseDerInteger(statusNode.value());
     }
@@ -637,8 +690,7 @@ public class Es10Util {
                     try {
                         result.add(parseDerInteger(child.value()));
                     } catch (RuntimeException e) {
-                        log.warn("NotificationMetadata 中的 seqNumber 无法解析，已跳过: {}",
-                                child.value());
+                        log.warn("NotificationMetadata 中的 seqNumber 无法解析，已跳过: {}", child.value());
                     }
                 }
             }
@@ -737,16 +789,6 @@ public class Es10Util {
         return sb.toString();
     }
 
-    private static String decodeUtf8(String hex) {
-        if (null == hex || hex.isEmpty()) {
-            return "";
-        }
-        try {
-            return new String(Hex.hexToBytes(hex), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return hex;
-        }
-    }
 
     // ==================== 结果对象 ====================
 
@@ -771,19 +813,28 @@ public class Es10Util {
      */
     @Getter
     @ToString
+    @AllArgsConstructor
     public static class EuiccConfiguredAddresses {
         /**
          * Default SM-DP+ 地址（FQDN）；未配置时为 {@code null}。
          */
         private final String defaultDpAddress;
+
+        private final String defaultDpAddressHex;
+
         /**
          * Root SM-DS 地址（FQDN）。
          */
         private final String rootDsAddress;
 
-        public EuiccConfiguredAddresses(String defaultDpAddress, String rootDsAddress) {
-            this.defaultDpAddress = defaultDpAddress;
-            this.rootDsAddress = rootDsAddress;
-        }
+        private final String rootDsAddressHex;
+
+        /**
+         * 原始 {@code EuiccConfiguredAddressesResponse} 的 {@code BF3C} 最外层节点。
+         * {@code tlvVal()} 返回包含标签、长度和值的完整 TLV。
+         */
+        private final TLV.TlvNode tlvNode;
+
+
     }
 }

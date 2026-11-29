@@ -363,7 +363,7 @@ assertEquals("D00D8103010500820281829902090A", proactiveResult.getFetchData());
 
 | 方法 | 标准 | 说明 |
 |---|---|---|
-| `getEuiccConfiguredAddresses()` | ES10a | 返回 `defaultDpAddress`（未配置为 `null`）与 `rootDsAddress` |
+| `getEuiccConfiguredAddresses()` | ES10a | 返回 `defaultDpAddress`（未配置为 `null`）、`rootDsAddress` 与原始 `BF3C` 节点；`getTlvNode().tlvVal()` 可取得完整响应 TLV |
 | `getEuiccChallenge()` | ES10b | 返回 challenge 的 `04` 节点；`value()` 为 16 字节 challenge 的 hex；响应结构不符时抛 `UncheckedException` |
 | `getEuiccInfo1()` / `getEuiccInfo2()` | ES10b | 返回 `BF20`/`BF22` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
 | `retrieveNotificationsList()` | ES10b | 返回 `BF2B` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
@@ -373,7 +373,7 @@ assertEquals("D00D8103010500820281829902090A", proactiveResult.getFetchData());
 | `getRat()` | ES10b | 返回 `BF43` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
 | `getEid()` | ES10c | 返回 EID 的 `5A` 节点；`value()` 为 32 个 hex 字符；获取或解析失败返回 `null` |
 
-**返回节点约定**：上述返回 TLV 的方法统一返回 `TLV.TlvNode`。`value()` 只返回节点的 Value hex，`tlvVal()`（或 `encode()`）返回 Tag + Length + Value 的完整 TLV。challenge/EID 返回业务字段子节点，因此原 `String` 调用方可直接用 `value()` 替代；Info、通知列表和 RAT 原调用方需要完整响应时改用 `tlvVal()`。
+**返回节点约定**：直接返回 TLV 的方法统一返回 `TLV.TlvNode`；`getEuiccConfiguredAddresses()` 仍返回地址结果对象，并通过 `getTlvNode()` 提供原始 `BF3C` 最外层节点。`value()` 只返回节点的 Value hex，`tlvVal()`（或 `encode()`）返回 Tag + Length + Value 的完整 TLV。challenge/EID 返回业务字段子节点，因此原 `String` 调用方可直接用 `value()` 替代；Info、通知列表和 RAT 原调用方需要完整响应时改用 `tlvVal()`。
 
 **示例 1：获取 EID**
 
@@ -407,6 +407,19 @@ int resetResult = es10Util.euiccMemoryReset(true, false, false);
 // 目标 eUICC 为 SGP.22 v2.x 时显式指定版本（BF34 / 3 位 resetOptions）
 int legacyResult = es10Util.euiccMemoryReset(true, false, false,
         Es10Util.EuiccSpecVersion.V2_X);
+```
+
+**示例 4：获取配置地址及原始 TLV**
+
+```java
+Es10Util.EuiccConfiguredAddresses addresses = es10Util.getEuiccConfiguredAddresses();
+String defaultDpAddress = addresses.getDefaultDpAddress();
+String rootDsAddress = addresses.getRootDsAddress();
+TLV.TlvNode responseNode = addresses.getTlvNode();
+String raw = responseNode.tlvVal();
+// 预期 defaultDpAddress：dp.example.com
+// 预期 rootDsAddress：ds.example.com
+// 预期 raw：BF3C200C0E64702E6578616D706C652E636F6D0C0E64732E6578616D706C652E636F6D
 ```
 
 **注意事项**
