@@ -10,8 +10,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 import javax.smartcardio.CardChannel;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -45,7 +43,7 @@ import java.util.stream.Collectors;
  * @date 2026/11/29
  */
 @Slf4j
-public class Es10Util {
+public class Es10Helper {
 
     /**
      * STORE DATA 基础 CLA（未按通道调整前）
@@ -97,7 +95,7 @@ public class Es10Util {
     /**
      * @param smartCard 已连接的 SmartCard 实例，不能为 {@code null}
      */
-    public Es10Util(SmartCard smartCard) {
+    public Es10Helper(SmartCard smartCard) {
         if (null == smartCard) {
             throw new UncheckedException("SmartCard 实例不能为空");
         }
