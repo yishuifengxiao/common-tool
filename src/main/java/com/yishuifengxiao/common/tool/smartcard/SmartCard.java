@@ -75,7 +75,8 @@ import java.util.stream.Collectors;
  * <h3>自动拉取与状态字处理</h3>
  * <ul>
  *     <li>SW1=0x61 → GET RESPONSE；SW1=0x91 → FETCH，并根据 FETCH 返回的 D0 主动式命令
- *     构造 TERMINAL RESPONSE；</li>
+ *     构造 TERMINAL RESPONSE；INS=E2 的 81E2/ES10 命令仅在 FETCH 数据为完整 D0 时
+ *     构造 8014，否则作为业务数据保留；</li>
  *     <li>61xx/91xx 自动处理链全程持有目标通道监视器锁，经由本类发送的同通道命令不能穿插；</li>
  *     <li><b>6C XX</b>：Le 错误。本类在自动拉取循环中自动将 Le 修正为 XX 并重发原命令，不再把 6C 当作失败；</li>
  *     <li><b>63 00</b>：认证状态未满足。本类将其视为失败，但不再自动重试。</li>
@@ -98,6 +99,10 @@ public class SmartCard {
      * 81E2 协议（Aadhaar eID）设计上要求命令在通道 1 上执行。
      * 本类在发送前会检查通道号，若目标通道不是 1，仅记录 <b>WARN</b> 日志并继续发送，
      * <b>不再抛异常</b>；请调用方确认 PC/SC 层不会把命令静默路由到通道 1。</p>
+     *
+     * <p><b>Le 语义</b>：本命令为短格式 case 3（无 Le），与
+     * {@link #transmit81E2InChannel(CardChannel, String)} 构造的 APDU 保持一致。
+     * 响应数据由 {@code 61xx}/{@code 91xx} 拉取，不依赖 Le。</p>
      */
     private static final String COMMAND_EID = "81E2910006BF3E035C015A";
 
@@ -177,6 +182,14 @@ public class SmartCard {
      * 捕获 {@link IllegalStateException} 时置 {@code false}。由实例方法在 {@code synchronized} 块内读写。</p>
      */
     private boolean connected = false;
+
+    /**
+     * 当前绑定通道是否已成功执行过 SELECT_ISR。
+     *
+     * <p>通道每次打开、失效或断开时重置为 {@code false}，保证<b>每个逻辑通道最多只选择一次
+     * ISD-R</b>，避免重复 SELECT 改变卡片应用状态或引入额外交互。</p>
+     */
+    private boolean isrSelected = false;
 
     /**
      * 当前连接到的终端实际名称。
@@ -540,6 +553,7 @@ public class SmartCard {
                 closeChannelQuietly(this.cardChannel);
             }
             this.cardChannel = null;
+            this.isrSelected = false;
             this.cardTerminal = null;
             this.connected = false;
             return this;
@@ -555,6 +569,7 @@ public class SmartCard {
         } finally {
             this.card = null;
             this.cardChannel = null;
+            this.isrSelected = false;
             this.cardTerminal = null;
             this.connected = false;
         }
@@ -580,6 +595,7 @@ public class SmartCard {
         if (null != this.cardChannel) {
             closeChannelQuietly(this.cardChannel);
             this.cardChannel = null;
+            this.isrSelected = false;
         }
         try {
             disconnect();
@@ -613,17 +629,21 @@ public class SmartCard {
             } catch (IllegalStateException e) {
                 log.warn("已缓存的逻辑通道已失效，将重新打开", e);
                 this.cardChannel = null;
+                this.isrSelected = false;
             }
         }
         // 已失效：主动释放失效通道引用
         if (null != this.cardChannel) {
             closeChannelQuietly(this.cardChannel);
             this.cardChannel = null;
+            this.isrSelected = false;
         }
         // 确保底层连接有效（必要时自动重连）
         ensureConnectedOrReconnect();
         try {
             this.cardChannel = this.card.openLogicalChannel();
+            // 新通道未执行过 SELECT_ISR
+            this.isrSelected = false;
         } catch (IllegalStateException e) {
             markDisconnected();
             throw new UncheckedException("卡片已失效（可能已被物理移除），无法打开逻辑通道", e);
@@ -703,8 +723,12 @@ public class SmartCard {
      * <p><b>通道语义</b>：本方法通过 {@link #applyChannelToApdu(String, int)} 按当前绑定通道号
      * 重写 {@code COMMAND_SELECT_ISR} 的 CLA 低 4 位，确保命令<b>发送到当前绑定通道</b>。</p>
      *
+     * <p><b>幂等语义</b>：同一绑定通道成功执行一次后记录标记，后续调用直接返回，不再发送
+     * SELECT APDU；通道重新打开或断开时标记自动复位，新通道会重新选择一次。</p>
+     *
      * @return 当前实例
      * @throws UncheckedException 未连接、传输失败或选择失败
+     * @see #ensureIsrSelected()
      */
     public synchronized SmartCard selectIsr() {
         CardChannel channel = this.cardChannel();
@@ -715,12 +739,48 @@ public class SmartCard {
             markDisconnected();
             throw new UncheckedException("通道已失效，无法获取通道号以选择 ISR 应用", e);
         }
+        // 当前通道已选择过 ISD-R：直接复用，避免重复 SELECT 改变卡片应用状态
+        if (this.isrSelected) {
+            return this;
+        }
         String command = applyChannelToApdu(COMMAND_SELECT_ISR, channelNumber);
         ApduResult r = transmitInChannel(channel, command, true);
         if (!r.isSuccess()) {
             throw new UncheckedException(
                     "选择 ISR 应用失败，SW=" + r.swHex() + "，data=" + r.getData());
         }
+        this.isrSelected = true;
+        return this;
+    }
+
+    /**
+     * 确保当前绑定通道已完成一次 ISD-R 选择。
+     *
+     * <p>若当前通道已成功执行过 {@link #selectIsr()}，本方法不发送任何 APDU；
+     * 通道失效重连或重新打开后选择标记会自动复位，从而在新通道上重新选择一次。</p>
+     *
+     * @return 当前实例
+     * @throws UncheckedException 通道无效、传输失败或选择失败
+     */
+    public synchronized SmartCard ensureIsrSelected() {
+        // 先校验并（必要时）绑定通道；通道被重新打开时 isrSelected 会复位为 false
+        this.cardChannel();
+        if (this.isrSelected) {
+            return this;
+        }
+        return this.selectIsr();
+    }
+
+    /**
+     * 复位 ISD-R 选择标记，使下一次 {@link #ensureIsrSelected()} 重新执行 SELECT。
+     *
+     * <p>用于外部代码在同一逻辑通道上切换了其他应用，或 STORE DATA 返回 {@code 6A82}
+     * （应用未选中 / 文件不存在）等“标记已失效”的场景。本方法只复位标记，不发送 APDU。</p>
+     *
+     * @return 当前实例
+     */
+    public synchronized SmartCard resetIsrSelection() {
+        this.isrSelected = false;
         return this;
     }
 
@@ -1153,6 +1213,7 @@ public class SmartCard {
             closeChannelQuietly(this.cardChannel);
         }
         this.cardChannel = null;
+        this.isrSelected = false;
         this.card = null;
         this.connected = false;
     }
@@ -1175,6 +1236,7 @@ public class SmartCard {
         }
         this.card = null;
         this.cardChannel = null;
+        this.isrSelected = false;
         this.cardTerminal = null;
         this.terminalName = null;
         this.connected = false;
@@ -1236,6 +1298,7 @@ public class SmartCard {
             }
             this.card = null;
             this.cardChannel = null;
+            this.isrSelected = false;
             this.cardTerminal = null;
             throw new UncheckedException(
                     "智能卡未连接且无终端信息，无法执行后续操作。请先 connect(...) 或通过构造注入 CardChannel");
@@ -1302,7 +1365,7 @@ public class SmartCard {
      * @throws UncheckedException 通道为 null、未连接、命令非法或传输失败
      */
     public synchronized Result transmitInChannel(CardChannel channel, List<String> hexCommands,
-                                                     boolean autoPull) {
+                                                 boolean autoPull) {
         if (null == channel) {
             throw new UncheckedException("逻辑通道不能为空");
         }
@@ -1386,6 +1449,10 @@ public class SmartCard {
      * 中间包为 {@code 81E211}。本方法使用 {@link #toHexByte(int)} 将序号补零为两位十六进制，
      * 避免 {@code Hex.numberToHexString} 返回单字符导致 APDU 长度为奇数。</p>
      *
+     * <p><b>Le 语义</b>：构造的 APDU 为短格式 case 3（{@code CLA INS P1 P2 Lc Data}），
+     * <b>不追加 Le 字节</b>，与 {@link #COMMAND_EID} 保持一致。数据通过 {@code 61xx}
+     * GET RESPONSE 或 {@code 91xx} FETCH 拉取，不依赖 Le。</p>
+     *
      * @param channel    目标通道（设计上应为通道 1，非 1 仅 WARN）
      * @param hexCommand 81E2 命令数据（不含 CLA 头）
      * @return 合并后的执行结果
@@ -1436,7 +1503,7 @@ public class SmartCard {
             String command = prefix
                     + toHexByte(i)
                     + toHexByte(chunk.length() / 2)
-                    + chunk + "00";
+                    + chunk;
 
             ApduResult transmitResult = transmitInChannel(channel, command, true);
             // 防御：transmitResult.getRecords() 可能为 null（全参构造注入 null 等极端场景）
@@ -1479,8 +1546,9 @@ public class SmartCard {
             markDisconnected();
             throw new UncheckedException("通道已失效（可能卡片已被物理移除），命令" + commandApdu + "传输失败", e);
         } catch (CardException e) {
+            // PC/SC 的拔卡、读卡器拔出、复位失败等也以 CardException 暴露，同样视为连接失效
+            markDisconnected();
             if (isPcscServiceStopped(e)) {
-                markDisconnected();
                 throw new UncheckedException(
                         "Windows Smart Card 服务已停止，请以管理员身份执行 `net start SCardSvr` 后重试", e);
             }
@@ -1498,6 +1566,7 @@ public class SmartCard {
                     markDisconnected();
                     throw new UncheckedException("6C 修正 Le 后通道已失效", e);
                 } catch (CardException e) {
+                    markDisconnected();
                     throw new UncheckedException("6C 修正 Le 后重发命令失败", e);
                 }
                 hexCommand = corrected;
@@ -1521,8 +1590,10 @@ public class SmartCard {
      * <p><b>原子性保证</b>：方法同时持有当前实例锁与目标 {@code channel} 的监视器锁，
      * 61xx/91xx 的整条自动处理链执行期间，其他经由本类发送的同通道命令不能穿插。</p>
      *
-     * <p><b>81E2 例外</b>：INS=E2 的 81E2 协议继续使用 91xx + FETCH 连续拉取，
-     * 其响应不是 D0 主动式命令，因此不构造 TERMINAL RESPONSE。</p>
+     * <p><b>INS=E2 的判定</b>：INS=E2 既可能是 81E2 业务协议，也可能是 ES10 的 STORE DATA。
+     * 因此不能仅凭 INS 决定是否发送 TERMINAL RESPONSE，而是在 FETCH 成功帧到达后判断累积数据
+     * 是否为完整的 D0 主动式命令：是则构造 8014 且该数据不计入 {@code data}；否则按 81E2
+     * 业务数据保留。</p>
      *
      * <p><b>返回数据</b>：{@code data} 只保留原始命令的业务响应及其 61xx/81E2 拉取数据；
      * 普通 91xx 主动式命令数据通过 {@link ApduResult#getFetchData()} 获取，TERMINAL RESPONSE
@@ -1542,24 +1613,25 @@ public class SmartCard {
             throw new UncheckedException("逻辑通道不能为空");
         }
         String normalizedInitialCommand = normalizeHex(hexCommand);
-        boolean terminalResponseEnabled = null == normalizedInitialCommand || normalizedInitialCommand.length() < 4
+        boolean nonE2Command = null == normalizedInitialCommand || normalizedInitialCommand.length() < 4
                 || !"E2".equalsIgnoreCase(normalizedInitialCommand.substring(2, 4));
         synchronized (channel) {
-            return transmitInChannelWithAutoPullLocked(result, channel, hexCommand, terminalResponseEnabled);
+            return transmitInChannelWithAutoPullLocked(result, channel, hexCommand, nonE2Command);
         }
     }
 
     /**
      * 通道监视器内的自动拉取实现，调用方必须已持有 {@code channel} 的监视器锁。
      *
-     * @param result                 已有结果
-     * @param channel                目标通道
-     * @param hexCommand             初始命令
-     * @param terminalResponseEnabled 是否在 91xx FETCH 后构造 TERMINAL RESPONSE
+     * @param result       已有结果
+     * @param channel      目标通道
+     * @param hexCommand   初始命令
+     * @param nonE2Command 初始命令不是 INS=E2 时为 {@code true}，此时 FETCH 成功即构造 8014；
+     *                     INS=E2 时为 {@code false}，需根据 FETCH 数据是否为完整 D0 再判定
      * @return 累积结果
      */
     private ApduResult transmitInChannelWithAutoPullLocked(ApduResult result, CardChannel channel, String hexCommand,
-                                                            boolean terminalResponseEnabled) {
+                                                           boolean nonE2Command) {
         StringBuilder responseData = new StringBuilder(result.getData() != null ? result.getData() : "");
         List<ExecuteRecord> records = result.getRecords();
         if (null == records) {
@@ -1577,7 +1649,7 @@ public class SmartCard {
 
         String currentCommand = hexCommand;
         boolean isOriginalCommand = true;
-        boolean terminalResponsePending = false;
+        boolean fetchCycleActive = false;
         boolean includeInResultData = true;
         StringBuilder pendingFetchData = new StringBuilder();
 
@@ -1592,8 +1664,8 @@ public class SmartCard {
                         "通道已失效（可能卡片已被物理移除），命令" + commandApdu
                                 + "传输失败（已自动拉取" + pullCount + "次）", e);
             } catch (CardException e) {
+                markDisconnected();
                 if (isPcscServiceStopped(e)) {
-                    markDisconnected();
                     throw new UncheckedException(
                             "Windows Smart Card 服务已停止，请以管理员身份执行 `net start SCardSvr` 后重试", e);
                 }
@@ -1601,12 +1673,11 @@ public class SmartCard {
             }
 
             String responseFrameData = Hex.bytesToHex(responseApdu.getData());
-            if (includeInResultData) {
-                responseData.append(responseFrameData);
-            }
-            if (terminalResponsePending) {
-                // 一个主动式命令可能由 FETCH 和后续 GET RESPONSE 分多帧返回，组包必须使用完整数据。
+            if (fetchCycleActive) {
+                // FETCH 周期内的数据先缓存，成功帧到达后再决定是主动式命令还是 81E2 业务数据
                 pendingFetchData.append(responseFrameData);
+            } else if (includeInResultData) {
+                responseData.append(responseFrameData);
             }
             records.add(new ExecuteRecord(currentCommand, Hex.bytesToHex(responseApdu.getBytes())));
 
@@ -1625,18 +1696,22 @@ public class SmartCard {
                         continue;
                     }
                 }
-                if (terminalResponsePending) {
+                if (fetchCycleActive) {
                     log.error("FETCH 阶段遭遇 Le 错误 6C{}，终端未能回复 TERMINAL RESPONSE，"
                             + "UICC 主动式会话可能仍处于等待状态", String.format("%02X", sw2));
                 } else {
                     log.debug("收到 6C{}，但无法修正 Le（命令结构不支持），视为完成", sw2);
                 }
+                flushPendingFetchData(fetchCycleActive, includeInResultData, pendingFetchData,
+                        responseData, result);
                 return result;
             }
 
             if (sw1 == SW1_AUTH_REQUIRED) {
                 log.debug("收到 63XX（认证状态未满足），停止自动拉取，SW={}",
                         String.format("%02X%02X", sw1, sw2));
+                flushPendingFetchData(fetchCycleActive, includeInResultData, pendingFetchData,
+                        responseData, result);
                 return result;
             }
 
@@ -1648,8 +1723,8 @@ public class SmartCard {
                 log.debug("检测到SW1=0x91，执行第{}次自动拉取（通道{}）", pullCount + 1, channelNumber);
                 currentCommand = applyChannelToApdu(
                         RETRIEVE_RESPONSE_PREFIX + toHexByte(sw2), channelNumber);
-                terminalResponsePending = terminalResponseEnabled;
-                includeInResultData = !terminalResponseEnabled;
+                fetchCycleActive = true;
+                includeInResultData = !nonE2Command;
                 pendingFetchData.setLength(0);
                 isOriginalCommand = false;
             } else if (sw1 == SW1_MORE_DATA) {
@@ -1657,10 +1732,20 @@ public class SmartCard {
                 currentCommand = applyChannelToApdu(
                         GET_RESPONSE_PREFIX + toHexByte(sw2), channelNumber);
                 isOriginalCommand = false;
-            } else if (terminalResponsePending && sw1 == SW1_SUCCESS) {
+            } else if (fetchCycleActive && sw1 == SW1_SUCCESS) {
                 String fetchData = pendingFetchData.toString();
+                // INS=E2 的 FETCH 数据可能是 81E2 业务数据，也可能是 ES10 触发的主动式命令，
+                // 只有完整且可构造 8014 的 D0 才视为主动式命令。
+                boolean proactive = nonE2Command || isCompleteProactiveCommand(fetchData);
+                if (!proactive) {
+                    flushPendingFetchData(fetchCycleActive, includeInResultData, pendingFetchData,
+                            responseData, result);
+                    fetchCycleActive = false;
+                    pendingFetchData.setLength(0);
+                    return result;
+                }
                 currentCommand = applyChannelToApdu(buildTerminalResponseCommand(fetchData), channelNumber);
-                terminalResponsePending = false;
+                fetchCycleActive = false;
                 includeInResultData = false;
                 pendingFetchData.setLength(0);
                 isOriginalCommand = false;
@@ -1668,10 +1753,33 @@ public class SmartCard {
             } else {
                 log.debug("命令执行完成，SW1=0x{}, SW2=0x{}",
                         Integer.toHexString(sw1), Integer.toHexString(sw2));
+                flushPendingFetchData(fetchCycleActive, includeInResultData, pendingFetchData,
+                        responseData, result);
                 return result;
             }
         }
         throw new UncheckedException("自动拉取次数超过限制(" + MAX_AUTO_PULL_COUNT + ")，可能存在异常");
+    }
+
+    /**
+     * 把尚未结束的 FETCH 周期数据写入业务 {@code data}。
+     *
+     * <p>用于 FETCH 未成功、或被判定为 81E2 业务数据的场景，保持“业务数据不丢失”的既有语义；
+     * 已识别为主动式命令的周期不会调用本方法。</p>
+     *
+     * @param fetchCycleActive   当前是否处于 FETCH 周期
+     * @param includeInResultData 当前周期的数据是否应写入业务 data
+     * @param pendingFetchData   已累积但尚未落盘的 FETCH 数据
+     * @param responseData       业务 data 累积器
+     * @param result             结果对象
+     */
+    private static void flushPendingFetchData(boolean fetchCycleActive, boolean includeInResultData,
+                                              StringBuilder pendingFetchData, StringBuilder responseData,
+                                              ApduResult result) {
+        if (fetchCycleActive && includeInResultData && pendingFetchData.length() > 0) {
+            responseData.append(pendingFetchData);
+            result.setData(responseData.toString());
+        }
     }
 
     /**
@@ -1746,6 +1854,24 @@ public class SmartCard {
     }
 
     /**
+     * 判断 FETCH 累积数据是否为可构造 8014 的完整 D0 主动式命令。
+     *
+     * <p>直接复用 {@link #buildTerminalResponseCommand(String)} 的校验逻辑，
+     * 避免“是否为主动式命令”和“如何构造 8014”两处判断不一致。</p>
+     *
+     * @param hexCommandData FETCH 及其后续 GET RESPONSE 累积的数据
+     * @return 完整且可构造 8014 时返回 {@code true}
+     */
+    private static boolean isCompleteProactiveCommand(String hexCommandData) {
+        try {
+            buildTerminalResponseCommand(hexCommandData);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
      * 在通道监视器内发送物理 APDU，与自动拉取链共用同一把通道锁。
      *
      * @param channel     目标通道
@@ -1760,22 +1886,52 @@ public class SmartCard {
     }
 
     /**
-     * 将 APDU 命令的 Le 替换为指定值（短格式、单字节 Le）。
+     * 将短格式 APDU 命令的 Le 替换为指定值。
      *
-     * <p>若命令长度不足以包含 Le，或结构不是短格式 case 2/case 4，返回 {@code null}，
-     * 表示无法安全修正。</p>
+     * <p>先按 ISO/IEC 7816-4 短格式（{@code Lc} 位于第 5 字节且不等于 0）解析 APDU 结构：</p>
+     * <ul>
+     *     <li>case 1（4 字节，无数据无 Le）：返回 {@code null}；</li>
+     *     <li>case 2（5 字节，仅 Le）：替换最后一个字节；</li>
+     *     <li>case 3（{@code 5 + Lc} 字节，有数据无 Le）：返回 {@code null}，
+     *     避免把最后一个数据字节误当 Le 覆盖；</li>
+     *     <li>case 4（{@code 5 + Lc + 1} 字节）：替换最后一个字节；</li>
+     *     <li>其他长度、扩展长度（第 5 字节为 {@code 0x00}）或非法 hex：返回 {@code null}。</li>
+     * </ul>
      */
     private static String replaceLe(String hexCommand, int newLe) {
-        if (null == hexCommand || hexCommand.length() < 10) {
-            // 至少 CLA INS P1 P2 Le = 5 字节 = 10 个 hex 字符
+        if (null == hexCommand || hexCommand.length() % 2 != 0) {
             return null;
         }
         String normalized = normalizeHex(hexCommand);
-        if (normalized == null || normalized.length() < 10 || normalized.length() % 2 != 0) {
+        if (null == normalized || normalized.length() % 2 != 0) {
             return null;
         }
-        // 短格式下 Le 为最后一个字节；将最后两个 hex 字符替换为 newLe
-        return normalized.substring(0, normalized.length() - 2) + toHexByte(newLe);
+        byte[] bytes = Hex.hexToBytes(normalized);
+        if (null == bytes || bytes.length < 4) {
+            return null;
+        }
+        if (bytes.length == 4) {
+            // case 1：没有 Le 字段，无法修正
+            return null;
+        }
+        if (bytes.length == 5) {
+            // case 2：最后一个字节就是 Le
+            return normalized.substring(0, normalized.length() - 2) + toHexByte(newLe);
+        }
+        int lc = bytes[4] & 0xFF;
+        if (lc == 0x00) {
+            // 扩展长度或第 5 字节不是 Lc，不支持短格式 Le 修正
+            return null;
+        }
+        if (bytes.length == 5 + lc) {
+            // case 3：有数据、无 Le，不能把最后一个数据字节当作 Le
+            return null;
+        }
+        if (bytes.length == 5 + lc + 1) {
+            // case 4：最后一个字节是 Le
+            return normalized.substring(0, normalized.length() - 2) + toHexByte(newLe);
+        }
+        return null;
     }
 
     /**
@@ -1939,6 +2095,27 @@ public class SmartCard {
          */
         public synchronized boolean isAnyFailure() {
             return stream().anyMatch(r -> !r.isSuccess());
+        }
+
+        /**
+         * 是否全部成功。
+         *
+         * <p>等价于 {@link #isAllSuccess()}。</p>
+         *
+         * @return 全部成功返回 {@code true}；空集合返回 {@code true}
+         */
+        public synchronized boolean isSuccess() {
+            return isAllSuccess();
+        }
+
+        /**
+         * 获取最后一条结果的响应数据。
+         *
+         * @return 最后一条结果的响应数据；集合为空时返回 {@code null}
+         */
+        public synchronized String getVal() {
+            ApduResult last = last();
+            return null == last ? null : last.getData();
         }
     }
 

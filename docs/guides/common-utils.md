@@ -312,8 +312,12 @@ assertTrue(RegexUtil.extractAllNumber("1.2.3").isEmpty());
 - APDU 传输方法通过名称明确通道语义：`transmitInCurrentChannel` 使用实例当前绑定通道，`transmitInNewChannel` 使用新建临时通道并在结束后关闭，`transmitInNewChannelWithIsr` 在临时通道上先选择 ISR；81E2 对应入口为 `transmit81E2InCurrentChannel` 和 `transmit81E2InNewChannelWithIsr`。
 - 显式传入 `CardChannel` 的底层入口使用 `transmitInChannel` / `transmit81E2InChannel`，自动拉取策略由 `transmitInChannelWithAutoPull` / `transmitInChannelWithoutAutoPull` 明确区分。
 - 批量命令返回 `SmartCard.Result`，单条命令返回 `SmartCard.ApduResult`。所有批量入口对 `null` / 空命令均返回空 `Result`，且此时不要求已连接。
-- 自动拉取时，`61xx` 继续使用 GET RESPONSE；`91xx` 使用 `8012 FETCH`，随后从返回的 `D0` TLV 提取 Command Details(`81`) 和 Device Identities(`82`)，交换设备源/目标并追加成功结果 `830100`，构造 `8014 TERMINAL RESPONSE`。FETCH 若返回 `61xx`，会累积 FETCH 与后续 GET RESPONSE 的全部数据后再构造 `8014`，不会只使用最后一帧。FETCH 普通失败保留原失败结果；FETCH 成功但 TLV 不完整时抛出 `UncheckedException`，不会发送伪造的响应。INS=E2 的 81E2/eID 协议保持原有连续 FETCH 行为，不构造 `8014`。
+- 自动拉取时，`61xx` 继续使用 GET RESPONSE；`91xx` 使用 `8012 FETCH`，随后从返回的 `D0` TLV 提取 Command Details(`81`) 和 Device Identities(`82`)，交换设备源/目标并追加成功结果 `830100`，构造 `8014 TERMINAL RESPONSE`。FETCH 若返回 `61xx`，会累积 FETCH 与后续 GET RESPONSE 的全部数据后再构造 `8014`，不会只使用最后一帧。FETCH 普通失败保留原失败结果；FETCH 成功但 TLV 不完整时抛出 `UncheckedException`，不会发送伪造的响应。**INS=E2 不再一律视为 81E2**：FETCH 成功后若累积数据是可构造 `8014` 的完整 `D0` 主动式命令，则发送 TERMINAL RESPONSE（ES10 STORE DATA 场景）；否则才按 81E2/eID 业务数据保留，不发送 `8014`。
 - `ApduResult.data` 只保存原始命令的业务响应及其 `61xx`/81E2 拉取数据；普通 `91xx` 主动式命令的 FETCH、TERMINAL RESPONSE 及其后续 GET RESPONSE 数据不写入 `data`，完整原始交互仍保存在 `records`。FETCH 阶段返回 `6Cxx` 时记录 ERROR，明确提示未能发送 TERMINAL RESPONSE；上一轮 FETCH 数据尚未完成又收到 `91xx` 时记录 WARN，并明确提示丢弃部分数据。
+- `6Cxx` 修正 Le 前先按短格式 APDU 结构解析 `Lc`：仅 case 2（5 字节，仅 Le）和 case 4（`5 + Lc + 1` 字节）会替换最后一个字节；case 1、case 3（有数据无 Le）以及扩展长度返回 `null`，避免把最后一个数据字节误当 Le 覆盖。
+- 物理拔卡、读卡器移除、复位失败等 `CardException` 也会复位连接状态（`isConnected()` 变为 `false`），使后续操作可触发自动重连，而不是继续持有“看似连接”的标志。
+- `selectIsr()` / `ensureIsrSelected()` 按通道去重后，可调用 `resetIsrSelection()` 显式复位标记（不发送 APDU），强制下一次操作重新 SELECT；`Es10Util` 在 STORE DATA 返回 `6A82` 时也会自动复位。
+- 81E2 分包构造的 APDU 统一为短格式 case 3（`CLA INS P1 P2 Lc Data`），中间包与最后一包都不追加 Le，与 `COMMAND_EID` 的形态一致；响应数据由 `61xx`/`91xx` 自动拉取，不依赖 Le。
 - `ApduResult.getFetchData()` 从 `records` 派生普通主动式命令数据，不新增序列化字段：拼接每个完整 FETCH 周期中 FETCH 及其 `61xx` GET RESPONSE 续帧的数据，按执行顺序返回且不含 SW；原始命令、TERMINAL RESPONSE 及其后续 GET RESPONSE 数据不会混入。81E2/eID 数据仍由 `data` 提供，异常重复 `91xx` 时被丢弃的半帧以及未进入 TERMINAL RESPONSE 的残缺周期不会写入返回值；`records` 为 `null`、为空或无完整普通 FETCH 周期时返回空字符串。
 - **升级提醒（破坏性变更）**：调整 `data` 语义前，普通 `91xx` 场景的 `data` 可能包含 FETCH、TERMINAL RESPONSE 等所有帧；调整后它只包含原命令业务数据。仍在从 `getData()` 中查找或解析 `D0...` 的调用方必须改为 `getFetchData()`，否则升级后会因取不到主动式命令而解析失败。TERMINAL RESPONSE 响应等完整原始报文仍可遍历 `records` 获取。
 - `61xx/91xx` 整条自动处理链持有目标 `CardChannel` 的监视器锁，不同 `SmartCard` 实例即使共用通道，也不能通过本类穿插其他 APDU。绕过本类直接调用 `CardChannel.transmit` 的代码也必须自行同步同一通道对象。
@@ -351,8 +355,66 @@ assertEquals("AABB", proactiveResult.getData());
 assertEquals("D00D8103010500820281829902090A", proactiveResult.getFetchData());
 ```
 
+## 16.3 eSIM 功能（`smartcard.Es10Util`）
+
+`Es10Util` 基于 SGP.22 v3.1 封装 ES10a/ES10b/ES10c 常用功能，所有命令统一以 STORE DATA（`CLA E2 91 00 Lc [ASN.1 DER]`）发送，并复用 `SmartCard` 的 `61xx/91xx` 自动拉取。
+
+**ISD-R 选择（自动，每个通道一次）**：ES10 命令必须发往 eUICC 的 ISD-R 应用。`Es10Util` 每次操作前会调用 `SmartCard.ensureIsrSelected()`：同一逻辑通道只发送一次 `SELECT_ISR`，后续操作直接复用；通道失效重连或重新打开后标记自动复位，会在新通道上重新选择一次，避免反复 SELECT 改变卡片应用状态。显式调用 `smartCard.selectIsr()` 同样幂等。
+
+| 方法 | 标准 | 说明 |
+|---|---|---|
+| `getEuiccConfiguredAddresses()` | ES10a | 返回 `defaultDpAddress`（未配置为 `null`）与 `rootDsAddress` |
+| `getEuiccChallenge()` | ES10b | 返回 16 字节 challenge 的 hex；响应结构不符时抛 `UncheckedException` |
+| `getEuiccInfo1()` / `getEuiccInfo2()` | ES10b | 返回 `BF20`/`BF22` 开头的完整 DER TLV，自动校验最外层标签 |
+| `retrieveNotificationsList()` | ES10b | 返回 `BF2B` 开头的完整 DER TLV，自动校验最外层标签 |
+| `extractSeqNumbers(String)` | ES10b | 从通知列表中提取 `seqNumber`，只从 `NotificationMetadata(BF2F)` 内取 `[0]` |
+| `removeNotificationFromList(int)` | ES10b | 返回 `deleteNotificationStatus` |
+| `euiccMemoryReset(...)` | ES10c | 默认 v3.1（`BF64`/7 位）；带 `EuiccSpecVersion` 的重载可选 v2.x（`BF34`/3 位） |
+| `getRat()` | ES10b | 返回 `BF43` 开头的完整 DER TLV，自动校验最外层标签 |
+| `getEid()` | ES10c | 返回 32 个 hex 字符的 EID；获取或解析失败返回 `null`（与 `SmartCard.getEid()` 一致） |
+
+**示例 1：获取 EID**
+
+```java
+SmartCard card = new SmartCard().connect("Reader A");
+Es10Util es10Util = new Es10Util(card);   // 首次操作会自动选择一次 ISD-R
+String eid = es10Util.getEid();
+// 预期：32 个十六进制字符，例如 F4904A00000000000000000000000011
+```
+
+**示例 2：拉取通知并提取序号**
+
+```java
+String raw = es10Util.retrieveNotificationsList();
+List<Integer> seqNumbers = Es10Util.extractSeqNumbers(raw);
+// 输入 BF2B0FBF370CA00A80020A0BBF2F03800105
+// 预期：[5]（transactionId 0x0A0B 不会被当成 seqNumber）
+```
+
+**示例 3：eUICC 内存重置**
+
+```java
+// 默认按 SGP.22 v3.1（BF64 / 7 位 resetOptions）
+int resetResult = es10Util.euiccMemoryReset(true, false, false);
+// 预期：0=ok，1=nothingToDelete，5=catBusy，104=ecallActive，127=undefinedError
+
+// 目标 eUICC 为 SGP.22 v2.x 时显式指定版本（BF34 / 3 位 resetOptions）
+int legacyResult = es10Util.euiccMemoryReset(true, false, false,
+        Es10Util.EuiccSpecVersion.V2_X);
+```
+
+**注意事项**
+
+- 通道复用：`Es10Util` 通过 `SmartCard.cardChannel()` 复用当前绑定通道，从不关闭通道；若未绑定会新建并绑定。
+- SELECT_ISR 按通道去重：同一通道最多执行一次，通道重开后自动重新选择一次；`selectIsr()` 本身也是幂等的。若外部代码在同一通道切换了其他应用，或 STORE DATA 返回 `6A82`，工具类会复位标记，下一次操作重新 SELECT；也可主动调用 `smartCard.resetIsrSelection()`。
+- 请求长度受 STORE DATA 单字节 `Lc` 限制（最大 255 字节），超过时抛 `UncheckedException`。
+- `euiccMemoryReset` 默认使用 `BF64`；v2.x 卡片使用带 `EuiccSpecVersion.V2_X` 的重载。**v3.1 的 `BF64` 标签与 7 位定义尚未从公开渠道核实，使用默认版本前请对照 SGP.22 v3.1 原文确认。**
+- 通知序号提取只认 `NotificationMetadata(BF2F)` 内的 `[0]`；`INTEGER` 按无符号解析，兼容非最短编码（如 128 编码为 `80`）。
+- `getEuiccChallenge()` 在响应结构不符时抛 `UncheckedException`；`getEid()` 与 `SmartCard.getEid()` 一致，失败时记录 ERROR 并返回 `null`。
+
 ## 17. 相关链接
 - 源码：`src/main/java/com/yishuifengxiao/common/tool/`
 - 回归测试：`src/test/java/com/yishuifengxiao/common/tool/Round6FixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round11ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round12ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round13ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round14ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round15ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round16ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round17ConvergentScanRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/Round18ScanFixRegressionTest.java`、`src/test/java/com/yishuifengxiao/common/tool/codec/CodecCompatibilityTest.java`、`src/test/java/com/yishuifengxiao/common/tool/CommonUtilsReviewFixTest.java`
+- eSIM 工具测试：`src/test/java/com/yishuifengxiao/common/tool/smartcard/Es10UtilTest.java`、`src/test/java/com/yishuifengxiao/common/tool/smartcard/Es10UtilExampleTest.java`
 - 变更记录：`docs/changelogs/202611121957-fix-round18-scan-fixes.md`
 - 历史变更记录：`docs/changelogs/202611121412-fix-round17-convergent-scan.md`、`docs/changelogs/202611121400-fix-round16-scan-fixes.md`

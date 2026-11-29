@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.smartcardio.Card;
 import javax.smartcardio.CardChannel;
+import javax.smartcardio.CardException;
 import javax.smartcardio.CommandAPDU;
 import javax.smartcardio.ResponseAPDU;
 import java.util.ArrayList;
@@ -531,11 +532,132 @@ public class SmartCardTest {
 
         ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
         verify(channel, times(2)).transmit(captor.capture());
-        assertArrayEquals(Hex.hexToBytes("81E2910002010200"), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes("81E29100020102"), captor.getAllValues().get(0).getBytes());
         assertArrayEquals(Hex.hexToBytes("8012000002"), captor.getAllValues().get(1).getBytes());
         assertEquals("BF3E015A", result.getData());
         assertEquals("", result.getFetchData());
         assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试多分包 81E2 构造：中间包与最后一包都不追加 Le，与 COMMAND_EID 的 case 3 形态一致。
+     */
+    @Test
+    public void testTransmit81E2InChannel_MultiChunkHasNoLe() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("9000"), response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+        String payload = "AB".repeat(256);
+
+        card.transmit81E2InChannel(channel, payload);
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertEquals("81E21100FF" + "AB".repeat(255),
+                Hex.bytesToHex(captor.getAllValues().get(0).getBytes()));
+        assertEquals("81E2910101AB",
+                Hex.bytesToHex(captor.getAllValues().get(1).getBytes()));
+    }
+
+    /**
+     * 测试 ES10 STORE DATA（INS=E2）返回 91xx 且 FETCH 为完整 D0 时，仍构造 8014，
+     * 且 D0 数据不写入业务 data。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_Es10StoreData91SendsTerminalResponse() throws Exception {
+        String storeData = "81E2910003BF2200";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("BF2203800101" + "9110"),
+                response(FETCH_DATA + "9000"),
+                response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(storeData).first();
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(3)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(storeData), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes("8012000010"), captor.getAllValues().get(1).getBytes());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_RESPONSE), captor.getAllValues().get(2).getBytes());
+        assertEquals("BF2203800101", result.getData());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试 ES10 的 case-3 命令收到 6Cxx 时不会把最后一个数据字节当作 Le 覆盖。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_Es10WrongLeCase3DoesNotOverwriteData() throws Exception {
+        String storeData = "81E2910003BF2200";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("6C10"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(storeData).first();
+
+        assertFalse(result.isSuccess());
+        assertEquals("6C10", result.swHex());
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(1)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(storeData), captor.getAllValues().get(0).getBytes());
+    }
+
+    /**
+     * 测试短格式 case-4 命令收到 6Cxx 时按 SW2 修正最后一个字节的 Le。
+     */
+    @Test
+    public void testTransmitInChannelWithoutAutoPull_WrongLeCase4ReplacesLe() throws Exception {
+        String command = "80CA000004AABBCCDD00";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("6C08"), response("9000"));
+        SmartCard card = new SmartCard(false, channel);
+
+        SmartCard.ApduResult result = card.transmitInChannelWithoutAutoPull(channel, command);
+
+        assertEquals("9000", result.swHex());
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes("80CA000004AABBCCDD08"),
+                captor.getAllValues().get(1).getBytes());
+    }
+
+    /**
+     * 测试传输抛 CardException 时复位连接状态，使后续可触发自动重连。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_CardExceptionResetsConnectionState() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenThrow(new CardException("reader removed"));
+        SmartCard card = new SmartCard(true, channel);
+        assertTrue(card.isConnected());
+
+        try {
+            card.transmitInCurrentChannel(TERMINAL_PROFILE);
+            fail("CardException 应抛出 UncheckedException");
+        } catch (UncheckedException e) {
+            assertTrue(e.getMessage().contains("传输失败"));
+        }
+        assertFalse(card.isConnected());
+    }
+
+    /**
+     * 测试 resetIsrSelection 复位标记后，下一次选择会重新发送 SELECT。
+     */
+    @Test
+    public void testResetIsrSelection_ForcesReselect() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        SmartCard card = new SmartCard(false, channel);
+
+        card.selectIsr();
+        card.selectIsr();
+        verify(channel, times(1)).transmit(any(CommandAPDU.class));
+
+        card.resetIsrSelection();
+        card.selectIsr();
+        verify(channel, times(2)).transmit(any(CommandAPDU.class));
     }
 
     /**
@@ -920,6 +1042,34 @@ public class SmartCardTest {
 
         // 验证可以实现Serializable接口
         assertTrue(record instanceof java.io.Serializable);
+    }
+
+    /**
+     * selectIsr 对同一通道只发送一次 SELECT；通道失效重开后在新通道上重新选择一次。
+     */
+    @Test
+    public void testSelectIsr_OncePerChannelAndReselectAfterReopen() throws Exception {
+        Card card = mock(Card.class);
+        CardChannel first = mock(CardChannel.class);
+        when(first.getCard()).thenReturn(card);
+        when(first.getChannelNumber()).thenReturn(0);
+        when(first.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        CardChannel second = mock(CardChannel.class);
+        when(second.getCard()).thenReturn(card);
+        when(second.getChannelNumber()).thenReturn(1);
+        when(second.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        when(card.openLogicalChannel()).thenReturn(second);
+
+        SmartCard sc = new SmartCard(false, first);
+        sc.selectIsr();
+        sc.selectIsr();
+        verify(first, times(1)).transmit(any(CommandAPDU.class));
+
+        // 模拟绑定通道失效：cardChannel() 会释放旧通道并重新打开
+        when(first.getChannelNumber()).thenThrow(new IllegalStateException("closed"));
+        sc.selectIsr();
+        sc.selectIsr();
+        verify(second, times(1)).transmit(any(CommandAPDU.class));
     }
 
     /**
