@@ -1,6 +1,7 @@
 package com.yishuifengxiao.common.tool.smartcard;
 
 import com.yishuifengxiao.common.tool.lang.Hex;
+import com.yishuifengxiao.common.tool.lang.TLV;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -56,6 +57,11 @@ public class Es10UtilExampleTest {
     private static final String EXAMPLE_1_EXPECTED_EID = "F4904A00000000000000000000000011";
 
     /**
+     * 示例 1：GetEID 返回节点的预期完整 TLV
+     */
+    private static final String EXAMPLE_1_EXPECTED_TLV = "5A10" + EXAMPLE_1_EXPECTED_EID;
+
+    /**
      * 示例 1：模拟卡片返回的完整响应（BF3E + 5A + SW=9000）
      */
     private static final String EXAMPLE_1_CARD_RESPONSE =
@@ -100,7 +106,9 @@ public class Es10UtilExampleTest {
         SmartCard card = new SmartCard(false, channel);
         Es10Util es10Util = new Es10Util(card);
 
-        assertEquals(EXAMPLE_1_EXPECTED_EID, es10Util.getEid());
+        TLV.TlvNode eidNode = es10Util.getEid();
+        assertEquals(EXAMPLE_1_EXPECTED_EID, eidNode.value());
+        assertEquals(EXAMPLE_1_EXPECTED_TLV, eidNode.tlvVal());
         assertEquals(Arrays.asList(SELECT_ISR_COMMAND, EXAMPLE_1_EXPECTED_COMMAND),
                 captureCommands(channel));
     }
@@ -116,9 +124,10 @@ public class Es10UtilExampleTest {
         SmartCard card = new SmartCard(false, channel);
         Es10Util es10Util = new Es10Util(card);
 
-        String raw = es10Util.retrieveNotificationsList();
-        assertEquals(EXAMPLE_2_CARD_RESPONSE, raw);
-        assertEquals(EXAMPLE_2_EXPECTED_SEQ_NUMBERS, Es10Util.extractSeqNumbers(raw));
+        TLV.TlvNode responseNode = es10Util.retrieveNotificationsList();
+        assertEquals(EXAMPLE_2_CARD_RESPONSE, responseNode.tlvVal());
+        assertEquals(EXAMPLE_2_EXPECTED_SEQ_NUMBERS,
+                Es10Util.extractSeqNumbers(responseNode.value()));
     }
 
     /**

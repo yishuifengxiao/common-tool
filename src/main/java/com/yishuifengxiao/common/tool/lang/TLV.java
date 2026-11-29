@@ -784,6 +784,23 @@ public final class TLV {
         public TlvResult children() {
             return TLV.parse(value);
         }
+
+        /**
+         * 将本节点重新编码为完整的 TLV 串（Tag + Length + Value）。
+         *
+         * <p>此方法委托 {@link TLV#toTLV(String, String)} 完成构建，
+         * 与 {@link #encode()} 的区别在于：{@code toTLV} 会对 tag 执行
+         * {@link TLV#clean(String)} + {@link TLV#upper(String)} 规范化，
+         * 并在 tag 非法时抛出 {@link IllegalArgumentException}，
+         * 适合手动构造的原始 tag/value；而 {@link #encode()} 直接拼接，
+         * 依赖构造器已完成的规范化，性能更优。</p>
+         *
+         * @return Tag + Length + Value 拼接后的十六进制串
+         * @throws IllegalArgumentException tag 非空且不是合法十六进制字符串时抛出
+         */
+        public String tlvVal() {
+            return toTLV(tag, value);
+        }
     }
 
     /**

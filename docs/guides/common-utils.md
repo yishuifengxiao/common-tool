@@ -364,30 +364,36 @@ assertEquals("D00D8103010500820281829902090A", proactiveResult.getFetchData());
 | 方法 | 标准 | 说明 |
 |---|---|---|
 | `getEuiccConfiguredAddresses()` | ES10a | 返回 `defaultDpAddress`（未配置为 `null`）与 `rootDsAddress` |
-| `getEuiccChallenge()` | ES10b | 返回 16 字节 challenge 的 hex；响应结构不符时抛 `UncheckedException` |
-| `getEuiccInfo1()` / `getEuiccInfo2()` | ES10b | 返回 `BF20`/`BF22` 开头的完整 DER TLV，自动校验最外层标签 |
-| `retrieveNotificationsList()` | ES10b | 返回 `BF2B` 开头的完整 DER TLV，自动校验最外层标签 |
-| `extractSeqNumbers(String)` | ES10b | 从通知列表中提取 `seqNumber`，只从 `NotificationMetadata(BF2F)` 内取 `[0]` |
+| `getEuiccChallenge()` | ES10b | 返回 challenge 的 `04` 节点；`value()` 为 16 字节 challenge 的 hex；响应结构不符时抛 `UncheckedException` |
+| `getEuiccInfo1()` / `getEuiccInfo2()` | ES10b | 返回 `BF20`/`BF22` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
+| `retrieveNotificationsList()` | ES10b | 返回 `BF2B` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
+| `extractSeqNumbers(String)` | ES10b | 从通知列表或其 `value()` 中提取 `seqNumber`，只从 `NotificationMetadata(BF2F)` 内取 `[0]` |
 | `removeNotificationFromList(int)` | ES10b | 返回 `deleteNotificationStatus` |
 | `euiccMemoryReset(...)` | ES10c | 默认 v3.1（`BF64`/7 位）；带 `EuiccSpecVersion` 的重载可选 v2.x（`BF34`/3 位） |
-| `getRat()` | ES10b | 返回 `BF43` 开头的完整 DER TLV，自动校验最外层标签 |
-| `getEid()` | ES10c | 返回 32 个 hex 字符的 EID；获取或解析失败返回 `null`（与 `SmartCard.getEid()` 一致） |
+| `getRat()` | ES10b | 返回 `BF43` 最外层节点，自动校验标签；`tlvVal()` 可取得完整 DER TLV |
+| `getEid()` | ES10c | 返回 EID 的 `5A` 节点；`value()` 为 32 个 hex 字符；获取或解析失败返回 `null` |
+
+**返回节点约定**：上述返回 TLV 的方法统一返回 `TLV.TlvNode`。`value()` 只返回节点的 Value hex，`tlvVal()`（或 `encode()`）返回 Tag + Length + Value 的完整 TLV。challenge/EID 返回业务字段子节点，因此原 `String` 调用方可直接用 `value()` 替代；Info、通知列表和 RAT 原调用方需要完整响应时改用 `tlvVal()`。
 
 **示例 1：获取 EID**
 
 ```java
 SmartCard card = new SmartCard().connect("Reader A");
 Es10Util es10Util = new Es10Util(card);   // 首次操作会自动选择一次 ISD-R
-String eid = es10Util.getEid();
-// 预期：32 个十六进制字符，例如 F4904A00000000000000000000000011
+TLV.TlvNode eidNode = es10Util.getEid();
+String eid = eidNode.value();
+String eidTlv = eidNode.tlvVal();
+// 预期 eid：F4904A00000000000000000000000011
+// 预期 eidTlv：5A10F4904A00000000000000000000000011
 ```
 
 **示例 2：拉取通知并提取序号**
 
 ```java
-String raw = es10Util.retrieveNotificationsList();
-List<Integer> seqNumbers = Es10Util.extractSeqNumbers(raw);
-// 输入 BF2B0FBF370CA00A80020A0BBF2F03800105
+TLV.TlvNode responseNode = es10Util.retrieveNotificationsList();
+String raw = responseNode.tlvVal();
+List<Integer> seqNumbers = Es10Util.extractSeqNumbers(responseNode.value());
+// 完整输入 BF2B0FBF370CA00A80020A0BBF2F03800105
 // 预期：[5]（transactionId 0x0A0B 不会被当成 seqNumber）
 ```
 

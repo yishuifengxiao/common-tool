@@ -2,6 +2,7 @@ package com.yishuifengxiao.common.tool.smartcard;
 
 import com.yishuifengxiao.common.tool.exception.UncheckedException;
 import com.yishuifengxiao.common.tool.lang.Hex;
+import com.yishuifengxiao.common.tool.lang.TLV;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -110,7 +111,10 @@ public class Es10UtilTest {
         String challenge = "0123456789ABCDEF0123456789ABCDEF";
         respond("9000", "BF2E12" + "0410" + challenge + "9000");
 
-        assertEquals(challenge, es10Util.getEuiccChallenge());
+        TLV.TlvNode challengeNode = es10Util.getEuiccChallenge();
+        assertEquals("04", challengeNode.tag());
+        assertEquals(challenge, challengeNode.value());
+        assertEquals("0410" + challenge, challengeNode.tlvVal());
         assertEquals(Arrays.asList(SELECT_ISR_COMMAND, "81E2910003BF2E00"), captureCommands());
     }
 
@@ -122,7 +126,10 @@ public class Es10UtilTest {
         String eid = "F4904A00000000000000000000000011";
         respond("9000", "BF3E12" + "5A10" + eid + "9000");
 
-        assertEquals(eid, es10Util.getEid());
+        TLV.TlvNode eidNode = es10Util.getEid();
+        assertEquals("5A", eidNode.tag());
+        assertEquals(eid, eidNode.value());
+        assertEquals("5A10" + eid, eidNode.tlvVal());
         assertEquals(Arrays.asList(SELECT_ISR_COMMAND, "81E2910006BF3E035C015A"),
                 captureCommands());
     }
@@ -133,13 +140,13 @@ public class Es10UtilTest {
     @Test
     public void testRawResponses_ValidatesOuterTag() throws Exception {
         respond("9000", "BF2003800101" + "9000");
-        assertEquals("BF2003800101", es10Util.getEuiccInfo1());
+        assertEquals("BF2003800101", es10Util.getEuiccInfo1().tlvVal());
 
         respond("BF2203800101" + "9000");
-        assertEquals("BF2203800101", es10Util.getEuiccInfo2());
+        assertEquals("BF2203800101", es10Util.getEuiccInfo2().tlvVal());
 
         respond("BF4303800101" + "9000");
-        assertEquals("BF4303800101", es10Util.getRat());
+        assertEquals("BF4303800101", es10Util.getRat().tlvVal());
     }
 
     /**
@@ -159,8 +166,9 @@ public class Es10UtilTest {
         String response = NOTIFICATION_WITH_TRANSACTION_ID;
         respond("9000", response + "9000");
 
-        assertEquals(response, es10Util.retrieveNotificationsList());
-        assertEquals(Collections.singletonList(5), Es10Util.extractSeqNumbers(response));
+        TLV.TlvNode responseNode = es10Util.retrieveNotificationsList();
+        assertEquals(response, responseNode.tlvVal());
+        assertEquals(Collections.singletonList(5), Es10Util.extractSeqNumbers(responseNode.value()));
         assertEquals(Arrays.asList(SELECT_ISR_COMMAND, "81E2910003BF2B00"), captureCommands());
     }
 
@@ -262,8 +270,8 @@ public class Es10UtilTest {
     public void testEs10Operations_AutoSelectIsrOnlyOncePerChannel() throws Exception {
         respond("9000", "BF2203800101" + "9000", "BF2203800101" + "9000");
 
-        assertEquals("BF2203800101", es10Util.getEuiccInfo2());
-        assertEquals("BF2203800101", es10Util.getEuiccInfo2());
+        assertEquals("BF2203800101", es10Util.getEuiccInfo2().tlvVal());
+        assertEquals("BF2203800101", es10Util.getEuiccInfo2().tlvVal());
 
         assertEquals(Arrays.asList(SELECT_ISR_COMMAND,
                 "81E2910003BF2200",
@@ -280,7 +288,7 @@ public class Es10UtilTest {
                 "D00D8103010500820281829902090A" + "9000",
                 "9000");
 
-        assertEquals("BF2203800101", es10Util.getEuiccInfo2());
+        assertEquals("BF2203800101", es10Util.getEuiccInfo2().tlvVal());
         assertEquals(Arrays.asList(
                 SELECT_ISR_COMMAND,
                 "81E2910003BF2200",
@@ -324,7 +332,7 @@ public class Es10UtilTest {
             assertTrue(e.getMessage().contains("6A82"));
         }
 
-        assertEquals("BF2203800101", es10Util.getEuiccInfo2());
+        assertEquals("BF2203800101", es10Util.getEuiccInfo2().tlvVal());
         assertEquals(Arrays.asList(
                 SELECT_ISR_COMMAND, "81E2910003BF2200",
                 SELECT_ISR_COMMAND, "81E2910003BF2200"), captureCommands());

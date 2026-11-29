@@ -154,10 +154,11 @@ public class Es10Util {
      * <p>响应：{@code GetEuiccChallengeResponse ::= [46] SEQUENCE {
      * euiccChallenge OCTET STRING }}。euiccChallenge 为 16 字节随机数（32 个 hex 字符）。</p>
      *
-     * @return euiccChallenge 的十六进制字符串
+     * @return euiccChallenge 的 OCTET STRING 节点；{@code value()} 为 challenge hex，
+     *         {@code tlvVal()} 为包含 {@code 04} 标签的完整 TLV
      * @throws UncheckedException 响应为空、结构不符或 euiccChallenge 字段非法
      */
-    public String getEuiccChallenge() {
+    public TLV.TlvNode getEuiccChallenge() {
         CardChannel channel = currentChannel();
         String responseData = executeStoreData("BF2E00", channel);
         return extractChallenge(responseData);
@@ -168,9 +169,10 @@ public class Es10Util {
      *
      * <p>请求 ASN.1 为空：{@code BF2000}。</p>
      *
-     * @return {@code EUICCInfo1} 的完整 DER TLV（hex，以 {@code BF20} 开头）
+     * @return {@code EUICCInfo1} 的最外层节点；{@code value()} 为内容 hex，
+     *         {@code tlvVal()} 为以 {@code BF20} 开头的完整 DER TLV
      */
-    public String getEuiccInfo1() {
+    public TLV.TlvNode getEuiccInfo1() {
         return executeExpectingTag("BF2000", "BF20", "GetEUICCInfo1");
     }
 
@@ -183,9 +185,10 @@ public class Es10Util {
      * 返回的 {@code EUICCInfo2} 是完整结构，包含 profileVersion、svn、
      * euiccFirmwareVer、extCardResource、uiccCapability、ts102241Version 等字段。</p>
      *
-     * @return {@code EUICCInfo2} 的完整 DER TLV（hex，以 {@code BF22} 开头）
+     * @return {@code EUICCInfo2} 的最外层节点；{@code value()} 为内容 hex，
+     *         {@code tlvVal()} 为以 {@code BF22} 开头的完整 DER TLV
      */
-    public String getEuiccInfo2() {
+    public TLV.TlvNode getEuiccInfo2() {
         return executeExpectingTag("BF2200", "BF22", "GetEUICCInfo2");
     }
 
@@ -203,9 +206,10 @@ public class Es10Util {
      * notificationsListResultError INTEGER { undefinedError(127) }
      * }}。</p>
      *
-     * @return {@code RetrieveNotificationsListResponse} 的完整 DER TLV（以 {@code BF2B} 开头）
+     * @return {@code RetrieveNotificationsListResponse} 的最外层节点；{@code value()} 为内容 hex，
+     *         {@code tlvVal()} 为以 {@code BF2B} 开头的完整 DER TLV
      */
-    public String retrieveNotificationsList() {
+    public TLV.TlvNode retrieveNotificationsList() {
         return executeExpectingTag("BF2B00", "BF2B", "RetrieveNotificationsList");
     }
 
@@ -351,9 +355,10 @@ public class Es10Util {
      *
      * <p>请求 ASN.1 为空，标签 {@code BF43}：{@code BF4300}。</p>
      *
-     * @return {@code GetRatResponse} 的完整 DER TLV（以 {@code BF43} 开头）
+     * @return {@code GetRatResponse} 的最外层节点；{@code value()} 为内容 hex，
+     *         {@code tlvVal()} 为以 {@code BF43} 开头的完整 DER TLV
      */
-    public String getRat() {
+    public TLV.TlvNode getRat() {
         return executeExpectingTag("BF4300", "BF43", "GetRAT");
     }
 
@@ -369,9 +374,10 @@ public class Es10Util {
      * <p><b>失败语义</b>：与 {@link SmartCard#getEid()} 保持一致，获取或解析失败时记录 ERROR
      * 并返回 {@code null}，不抛出异常。</p>
      *
-     * @return EID 的十六进制字符串（32 个 hex 字符）；获取或解析失败返回 {@code null}
+     * @return EID 的 {@code 5A} 节点；{@code value()} 为 32 个 hex 字符的 EID，
+     *         {@code tlvVal()} 为完整 EID TLV；获取或解析失败返回 {@code null}
      */
-    public String getEid() {
+    public TLV.TlvNode getEid() {
         try {
             CardChannel channel = currentChannel();
             String responseData = executeStoreData("BF3E035C015A", channel);
@@ -424,7 +430,7 @@ public class Es10Util {
     }
 
     /**
-     * 执行 ES10 请求并校验响应最外层 tag，适用于“直接返回完整 DER TLV”的方法。
+     * 执行 ES10 请求并校验响应最外层 tag，适用于“直接返回最外层 TLV 节点”的方法。
      *
      * <p>响应无法解析或最外层 tag 与预期不符时抛出 {@link UncheckedException}，
      * 避免把错误结构当作业务数据交给调用方。</p>
@@ -432,9 +438,9 @@ public class Es10Util {
      * @param requestDataHex ASN.1 DER 请求数据（hex）
      * @param expectedTag    期望的响应最外层 tag（如 {@code BF22}）
      * @param opName         操作名称（用于错误信息）
-     * @return 响应数据字段（hex，包含最外层 tag）
+     * @return 校验通过的最外层 TLV 节点
      */
-    private String executeExpectingTag(String requestDataHex, String expectedTag, String opName) {
+    private TLV.TlvNode executeExpectingTag(String requestDataHex, String expectedTag, String opName) {
         CardChannel channel = currentChannel();
         String responseData = executeStoreData(requestDataHex, channel);
         TLV.TlvResult top = TLV.parseTopLevelTlv(responseData);
@@ -445,7 +451,7 @@ public class Es10Util {
         if (!expectedTag.equalsIgnoreCase(root.tag())) {
             throw new UncheckedException(opName + " 响应标签不是 " + expectedTag + ": " + root.tag());
         }
-        return responseData;
+        return root;
     }
 
     /**
@@ -518,8 +524,10 @@ public class Es10Util {
      * <p>响应无法解析、最外层标签不是 {@code BF2E}，或首个子节点不是 OCTET STRING（{@code 04}）
      * 时抛出 {@link UncheckedException}。错误的 challenge 若继续参与认证会导致难以排查的下游失败，
      * 因此不再回退返回原始响应。</p>
+     *
+     * @return euiccChallenge 的 OCTET STRING 节点
      */
-    private String extractChallenge(String responseData) {
+    private TLV.TlvNode extractChallenge(String responseData) {
         if (null == responseData || responseData.isEmpty()) {
             throw new UncheckedException("GetEUICCChallenge 响应为空");
         }
@@ -540,7 +548,7 @@ public class Es10Util {
             throw new UncheckedException(
                     "GetEUICCChallenge 响应 euiccChallenge 字段不是 OCTET STRING: " + challengeNode.tag());
         }
-        return challengeNode.value();
+        return challengeNode;
     }
 
     /**
@@ -580,8 +588,10 @@ public class Es10Util {
      * <p>EID 字段标签为 {@code 5A}（APPLICATION 26）。响应结构不符、最外层标签不是 {@code BF3E}
      * 或找不到 {@code 5A} 时抛出 {@link UncheckedException}，不回退到原始响应或任意子节点，
      * 避免把错误结构当作 EID 交给调用方。</p>
+     *
+     * @return EID 的 {@code 5A} 节点
      */
-    private String extractEid(String responseData) {
+    private TLV.TlvNode extractEid(String responseData) {
         if (null == responseData || responseData.isEmpty()) {
             throw new UncheckedException("GetEID 响应为空");
         }
@@ -599,7 +609,7 @@ public class Es10Util {
         }
         for (TLV.TlvNode node : children.nodes()) {
             if (TAG_EID.equalsIgnoreCase(node.tag())) {
-                return node.value();
+                return node;
             }
         }
         throw new UncheckedException("GetEID 响应未包含 5A 标签: " + responseData);
