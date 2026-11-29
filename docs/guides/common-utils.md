@@ -309,10 +309,46 @@ assertTrue(RegexUtil.extractAllNumber("1.2.3").isEmpty());
 - `connect(String)` 在已连接状态下切换到其他读卡器时，会先 `disconnect()` 旧连接再建立新连接，避免 APDU 仍发往旧卡片而 `terminalName` 已变更。
 - 指定终端不存在时先释放已有物理连接再抛 `UncheckedException`，不再把 `card` 置空造成连接泄漏。
 - 重复 `connect` 同一读卡器为空操作，直接返回当前实例。
+- APDU 传输方法通过名称明确通道语义：`transmitInCurrentChannel` 使用实例当前绑定通道，`transmitInNewChannel` 使用新建临时通道并在结束后关闭，`transmitInNewChannelWithIsr` 在临时通道上先选择 ISR；81E2 对应入口为 `transmit81E2InCurrentChannel` 和 `transmit81E2InNewChannelWithIsr`。
+- 显式传入 `CardChannel` 的底层入口使用 `transmitInChannel` / `transmit81E2InChannel`，自动拉取策略由 `transmitInChannelWithAutoPull` / `transmitInChannelWithoutAutoPull` 明确区分。
+- 批量命令返回 `SmartCard.Result`，单条命令返回 `SmartCard.ApduResult`。所有批量入口对 `null` / 空命令均返回空 `Result`，且此时不要求已连接。
+- 自动拉取时，`61xx` 继续使用 GET RESPONSE；`91xx` 使用 `8012 FETCH`，随后从返回的 `D0` TLV 提取 Command Details(`81`) 和 Device Identities(`82`)，交换设备源/目标并追加成功结果 `830100`，构造 `8014 TERMINAL RESPONSE`。FETCH 若返回 `61xx`，会累积 FETCH 与后续 GET RESPONSE 的全部数据后再构造 `8014`，不会只使用最后一帧。FETCH 普通失败保留原失败结果；FETCH 成功但 TLV 不完整时抛出 `UncheckedException`，不会发送伪造的响应。INS=E2 的 81E2/eID 协议保持原有连续 FETCH 行为，不构造 `8014`。
+- `ApduResult.data` 只保存原始命令的业务响应及其 `61xx`/81E2 拉取数据；普通 `91xx` 主动式命令的 FETCH、TERMINAL RESPONSE 及其后续 GET RESPONSE 数据不写入 `data`，完整原始交互仍保存在 `records`。FETCH 阶段返回 `6Cxx` 时记录 ERROR，明确提示未能发送 TERMINAL RESPONSE；上一轮 FETCH 数据尚未完成又收到 `91xx` 时记录 WARN，并明确提示丢弃部分数据。
+- `ApduResult.getFetchData()` 从 `records` 派生普通主动式命令数据，不新增序列化字段：拼接每个完整 FETCH 周期中 FETCH 及其 `61xx` GET RESPONSE 续帧的数据，按执行顺序返回且不含 SW；原始命令、TERMINAL RESPONSE 及其后续 GET RESPONSE 数据不会混入。81E2/eID 数据仍由 `data` 提供，异常重复 `91xx` 时被丢弃的半帧以及未进入 TERMINAL RESPONSE 的残缺周期不会写入返回值；`records` 为 `null`、为空或无完整普通 FETCH 周期时返回空字符串。
+- **升级提醒（破坏性变更）**：调整 `data` 语义前，普通 `91xx` 场景的 `data` 可能包含 FETCH、TERMINAL RESPONSE 等所有帧；调整后它只包含原命令业务数据。仍在从 `getData()` 中查找或解析 `D0...` 的调用方必须改为 `getFetchData()`，否则升级后会因取不到主动式命令而解析失败。TERMINAL RESPONSE 响应等完整原始报文仍可遍历 `records` 获取。
+- `61xx/91xx` 整条自动处理链持有目标 `CardChannel` 的监视器锁，不同 `SmartCard` 实例即使共用通道，也不能通过本类穿插其他 APDU。绕过本类直接调用 `CardChannel.transmit` 的代码也必须自行同步同一通道对象。
 
 ```java
 SmartCard card = new SmartCard().connect("Reader A");
 card.connect("Reader B");   // 先断开 Reader A，再连接 Reader B
+```
+
+```java
+// 空命令示例：五个高级入口均返回空Result，不发起硬件操作
+SmartCard card = new SmartCard();
+String[] emptyCommands = {};
+SmartCard.Result current = card.transmitInCurrentChannel(emptyCommands);
+SmartCard.Result temporary = card.transmitInNewChannel(emptyCommands);
+SmartCard.Result temporaryWithIsr = card.transmitInNewChannelWithIsr(emptyCommands);
+SmartCard.Result eidCurrent = card.transmit81E2InCurrentChannel(emptyCommands);
+SmartCard.Result eidTemporary = card.transmit81E2InNewChannelWithIsr(emptyCommands);
+assertTrue(current.isEmpty() && temporary.isEmpty() && temporaryWithIsr.isEmpty());
+assertTrue(eidCurrent.isEmpty() && eidTemporary.isEmpty());
+
+// Result保存ApduResult，并聚合成功状态
+SmartCard.Result batch = new SmartCard.Result();
+batch.add(new SmartCard.ApduResult().setSw1(0x90).setSw2(0x00));
+assertTrue(batch.isAllSuccess());
+assertFalse(batch.isAnyFailure());
+
+// 普通91xx迁移示例：data保留业务数据，D0主动式命令改用getFetchData()
+SmartCard.ApduResult proactiveResult = new SmartCard.ApduResult()
+        .setData("AABB")
+        .addRecord(new SmartCard.ExecuteRecord("8010000000", "AABB910F"))
+        .addRecord(new SmartCard.ExecuteRecord("801200000F", "D00D8103010500820281829902090A9000"))
+        .addRecord(new SmartCard.ExecuteRecord("801400000C810301050082028281830100", "CCDD9000"));
+assertEquals("AABB", proactiveResult.getData());
+assertEquals("D00D8103010500820281829902090A", proactiveResult.getFetchData());
 ```
 
 ## 17. 相关链接

@@ -439,13 +439,18 @@ public class UserVO {
 
 ## 15. 智能卡（`smartcard`）
 
-**`SmartCard`**：列举读卡器、连接/断开、逻辑通道、发送 APDU（十六进制）、SW=0x61 时自动 GET RESPONSE、81E2 通道、读取 eID。
+**`SmartCard`**：列举读卡器、连接/断开、逻辑通道、发送 APDU（十六进制）、SW=0x61 时自动 GET RESPONSE、SW=0x91 时自动 FETCH + TERMINAL RESPONSE（81E2 除外）、81E2 通道、读取 eID。61xx/91xx 自动处理全程持有通道锁，禁止同通道命令穿插。
+
+> **升级提醒（破坏性变更）**：普通 `91xx` 场景的 `ApduResult.data` 已从“包含 FETCH、TERMINAL RESPONSE 等所有帧”调整为“只包含原命令业务数据”。原先从 `getData()` 解析 `D0...` 主动式命令的调用方，升级后必须改用 `getFetchData()`；完整原始交互仍保留在 `records`。
 
 ```java
 SmartCard card = new SmartCard();
 List<String> terminals = card.getCardTerminalNames();
 card.connect(terminals.get(0));
-SmartCard.ApduResult r = card.transmit("00A4040000", true);
+SmartCard.Result results = card.transmitInCurrentChannel("00A4040000");
+SmartCard.ApduResult r = results.first();
+String businessData = r.getData();
+String fetchData = r.getFetchData(); // 普通91xx的D0主动式命令数据
 card.disconnect();
 ```
 

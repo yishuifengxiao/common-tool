@@ -60,7 +60,7 @@ import java.util.stream.Collectors;
  *     <li>{@link #selectIsr()} 与自动拉取命令均通过 {@link #applyChannelToApdu(String, int)}
  *     动态重写 CLA，确保与<b>实际使用的通道</b>匹配。</li>
  *     <li><b>81E2 协议（Aadhaar eID）设计上要求逻辑通道 1</b>：{@link #COMMAND_EID} 与
- *     {@link #transmit81E2On(CardChannel, String)} 生成的命令 CLA 固定为 {@code 0x81}。
+ *     {@link #transmit81E2InChannel(CardChannel, String)} 生成的命令 CLA 固定为 {@code 0x81}。
  *     本类在发送前会检查通道号：若目标通道不是 1，仅记录 <b>WARN</b> 日志，<b>不再抛异常</b>，
  *     仍继续发送命令。请调用方自行确认 PC/SC 层不会把命令静默路由到通道 1 而导致排查困难。</li>
  * </ul>
@@ -74,7 +74,9 @@ import java.util.stream.Collectors;
  *
  * <h3>自动拉取与状态字处理</h3>
  * <ul>
- *     <li>SW1=0x61 → GET RESPONSE；SW1=0x91 → RETRIEVE RESPONSE；</li>
+ *     <li>SW1=0x61 → GET RESPONSE；SW1=0x91 → FETCH，并根据 FETCH 返回的 D0 主动式命令
+ *     构造 TERMINAL RESPONSE；</li>
+ *     <li>61xx/91xx 自动处理链全程持有目标通道监视器锁，经由本类发送的同通道命令不能穿插；</li>
  *     <li><b>6C XX</b>：Le 错误。本类在自动拉取循环中自动将 Le 修正为 XX 并重发原命令，不再把 6C 当作失败；</li>
  *     <li><b>63 00</b>：认证状态未满足。本类将其视为失败，但不再自动重试。</li>
  * </ul>
@@ -137,7 +139,7 @@ public class SmartCard {
     private static final int SW1_MORE_DATA = 0x61;
 
     /**
-     * 状态字 SW1：81E2 协议下的"还有更多数据"（配合 RETRIEVE RESPONSE）
+     * 状态字 SW1：有主动式命令数据待通过 FETCH 拉取
      */
     private static final int SW1_RETRIEVE = 0x91;
 
@@ -158,7 +160,7 @@ public class SmartCard {
     private static final String GET_RESPONSE_PREFIX = "01C00000";
 
     /**
-     * RETRIEVE RESPONSE 命令前缀（CLA=80, INS=12, P1=00, P2=00），后接 Le 字节。
+     * FETCH 命令前缀（CLA=80, INS=12, P1=00, P2=00），后接 Le 字节。
      * 发送前 CLA 会被 {@link #applyChannelToApdu(String, int)} 按实际通道重写。
      */
     private static final String RETRIEVE_RESPONSE_PREFIX = "80120000";
@@ -270,7 +272,7 @@ public class SmartCard {
      * 请勿在外部继续使用。</p>
      *
      * <p><b>通道提示</b>：若注入通道不是通道 1，81E2 相关方法（{@code COMMAND_EID} 与
-     * {@code transmit81E2*}）在发送前会记录 <b>WARN</b> 日志，但仍继续发送，
+     * {@code transmit81E2In*}）在发送前会记录 <b>WARN</b> 日志，但仍继续发送，
      * 由调用方自行确认 PC/SC 层不会把命令静默路由到通道 1。</p>
      *
      * @param autoPull    是否启用自动拉取
@@ -714,7 +716,7 @@ public class SmartCard {
             throw new UncheckedException("通道已失效，无法获取通道号以选择 ISR 应用", e);
         }
         String command = applyChannelToApdu(COMMAND_SELECT_ISR, channelNumber);
-        ApduResult r = transmitOn(channel, command, true);
+        ApduResult r = transmitInChannel(channel, command, true);
         if (!r.isSuccess()) {
             throw new UncheckedException(
                     "选择 ISR 应用失败，SW=" + r.swHex() + "，data=" + r.getData());
@@ -738,14 +740,14 @@ public class SmartCard {
      */
     public synchronized String getEid() {
         try {
-            ApduResults rs = executeWithNewLogicalChannelAndSelectIsr(
+            Result rs = executeWithNewLogicalChannelAndSelectIsr(
                     channel -> {
                         int chNum = channel.getChannelNumber();
                         if (chNum != 1) {
                             log.warn("81E2 eID 命令设计上要求逻辑通道 1，但当前通道为 {}。" +
                                     "仍将继续发送，请确认 PC/SC 层不会把命令静默路由到通道 1", chNum);
                         }
-                        return transmitInternal(channel, Collections.singletonList(COMMAND_EID), true);
+                        return transmitInChannel(channel, Collections.singletonList(COMMAND_EID), true);
                     },
                     "获取 eID 失败",
                     "获取 eID 失败");
@@ -772,11 +774,11 @@ public class SmartCard {
      * @param hexCommands 十六进制命令列表
      * @return 按顺序累积的执行结果；空数组 / null 返回空结果
      */
-    public synchronized ApduResults transmit(String... hexCommands) {
+    public synchronized Result transmitInCurrentChannel(String... hexCommands) {
         if (null == hexCommands || hexCommands.length == 0) {
-            return new ApduResults();
+            return new Result();
         }
-        return transmitInternal(this.cardChannel(), Arrays.asList(hexCommands));
+        return transmitInChannel(this.cardChannel(), Arrays.asList(hexCommands));
     }
 
     /**
@@ -784,13 +786,13 @@ public class SmartCard {
      *
      * @param hexCommands 十六进制命令列表
      * @return 执行结果集合；空集合 / null 返回空结果
-     * @see #transmit(String...)
+     * @see #transmitInCurrentChannel(String...)
      */
-    public synchronized ApduResults transmit(List<String> hexCommands) {
+    public synchronized Result transmitInCurrentChannel(List<String> hexCommands) {
         if (null == hexCommands || hexCommands.isEmpty()) {
-            return new ApduResults();
+            return new Result();
         }
-        return transmitInternal(this.cardChannel(), hexCommands);
+        return transmitInChannel(this.cardChannel(), hexCommands);
     }
 
 
@@ -801,9 +803,9 @@ public class SmartCard {
      * @param hexCommands 十六进制命令列表
      * @return 执行结果集合；空数组 / null 返回空结果
      */
-    public synchronized ApduResults transmitInNewChannel(String... hexCommands) {
+    public synchronized Result transmitInNewChannel(String... hexCommands) {
         if (null == hexCommands || hexCommands.length == 0) {
-            return new ApduResults();
+            return new Result();
         }
         return transmitInNewChannel(Arrays.asList(hexCommands));
     }
@@ -811,18 +813,18 @@ public class SmartCard {
     /**
      * 新建临时通道 → 依次执行 → 关闭（List）。
      *
-     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmit(List)} 语义一致）。</p>
+     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmitInCurrentChannel(List)} 语义一致）。</p>
      *
      * @param hexCommands 十六进制命令列表
      * @return 执行结果集合；空集合 / null 返回空结果
      * @see #transmitInNewChannel(String...)
      */
-    public synchronized ApduResults transmitInNewChannel(List<String> hexCommands) {
+    public synchronized Result transmitInNewChannel(List<String> hexCommands) {
         if (null == hexCommands || hexCommands.isEmpty()) {
-            return new ApduResults();
+            return new Result();
         }
         return executeWithNewLogicalChannel(
-                channel -> transmitInternal(channel, hexCommands),
+                channel -> transmitInChannel(channel, hexCommands),
                 "在新逻辑通道上执行命令失败",
                 "在新逻辑通道上执行命令失败");
     }
@@ -835,9 +837,9 @@ public class SmartCard {
      * @return 执行结果集合；空数组 / null 返回空结果
      * @throws UncheckedException 选 ISR 失败或命令传输失败
      */
-    public synchronized ApduResults transmitInNewChannelWithIsr(String... hexCommands) {
+    public synchronized Result transmitInNewChannelWithIsr(String... hexCommands) {
         if (null == hexCommands || hexCommands.length == 0) {
-            return new ApduResults();
+            return new Result();
         }
         return transmitInNewChannelWithIsr(Arrays.asList(hexCommands));
     }
@@ -845,18 +847,18 @@ public class SmartCard {
     /**
      * 新建临时通道 → 选 ISR → 依次执行 → 关闭（List）。
      *
-     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmit(List)} 语义一致）。</p>
+     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmitInCurrentChannel(List)} 语义一致）。</p>
      *
      * @param hexCommands 十六进制命令列表
      * @return 执行结果集合；空集合 / null 返回空结果
      * @see #transmitInNewChannelWithIsr(String...)
      */
-    public synchronized ApduResults transmitInNewChannelWithIsr(List<String> hexCommands) {
+    public synchronized Result transmitInNewChannelWithIsr(List<String> hexCommands) {
         if (null == hexCommands || hexCommands.isEmpty()) {
-            return new ApduResults();
+            return new Result();
         }
         return executeWithNewLogicalChannelAndSelectIsr(
-                channel -> transmitInternal(channel, hexCommands),
+                channel -> transmitInChannel(channel, hexCommands),
                 "在新逻辑通道(含ISR)上执行命令失败",
                 "在新逻辑通道(含ISR)上执行命令失败");
     }
@@ -873,11 +875,11 @@ public class SmartCard {
      * @param hexCommands 81E2 命令数据（不含 CLA 头）
      * @return 执行结果集合；空数组 / null 返回空结果
      */
-    public synchronized ApduResults transmit81E2(String... hexCommands) {
+    public synchronized Result transmit81E2InCurrentChannel(String... hexCommands) {
         if (null == hexCommands || hexCommands.length == 0) {
-            return new ApduResults();
+            return new Result();
         }
-        return transmit81E2Internal(this.cardChannel(), Arrays.asList(hexCommands));
+        return transmit81E2InChannel(this.cardChannel(), Arrays.asList(hexCommands));
     }
 
     /**
@@ -885,13 +887,13 @@ public class SmartCard {
      *
      * @param hexCommands 81E2 命令数据
      * @return 执行结果集合；空集合 / null 返回空结果
-     * @see #transmit81E2(String...)
+     * @see #transmit81E2InCurrentChannel(String...)
      */
-    public synchronized ApduResults transmit81E2(List<String> hexCommands) {
+    public synchronized Result transmit81E2InCurrentChannel(List<String> hexCommands) {
         if (null == hexCommands || hexCommands.isEmpty()) {
-            return new ApduResults();
+            return new Result();
         }
-        return transmit81E2Internal(this.cardChannel(), hexCommands);
+        return transmit81E2InChannel(this.cardChannel(), hexCommands);
     }
 
     /**
@@ -900,9 +902,9 @@ public class SmartCard {
      * @param hexCommands 81E2 命令数据
      * @return 执行结果集合；空数组 / null 返回空结果
      */
-    public synchronized ApduResults transmit81E2InNewChannelWithIsr(String... hexCommands) {
+    public synchronized Result transmit81E2InNewChannelWithIsr(String... hexCommands) {
         if (null == hexCommands || hexCommands.length == 0) {
-            return new ApduResults();
+            return new Result();
         }
         return transmit81E2InNewChannelWithIsr(Arrays.asList(hexCommands));
     }
@@ -910,23 +912,23 @@ public class SmartCard {
     /**
      * 新建临时通道 → 选 ISR → 执行 81E2 命令（List）。
      *
-     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmit(List)} 语义一致）。</p>
+     * <p>空集合 / null 直接返回空结果，不要求已连接（与 {@link #transmitInCurrentChannel(List)} 语义一致）。</p>
      *
      * <p><b>通道提示</b>：81E2 命令 CLA 固定为 {@code 0x81}（逻辑通道 1）。
      * {@link #executeWithNewLogicalChannelAndSelectIsr} 打开的新通道通常为通道 1，
-     * 但若通道 1 已被占用，新通道可能为其他值。此时 {@link #transmit81E2On} 仅记录 <b>WARN</b>
+     * 但若通道 1 已被占用，新通道可能为其他值。此时 {@link #transmit81E2InChannel(CardChannel, String)} 仅记录 <b>WARN</b>
      * 日志并继续发送，<b>不再抛异常</b>。</p>
      *
      * @param hexCommands 81E2 命令数据
      * @return 执行结果集合；空集合 / null 返回空结果
      * @see #transmit81E2InNewChannelWithIsr(String...)
      */
-    public synchronized ApduResults transmit81E2InNewChannelWithIsr(List<String> hexCommands) {
+    public synchronized Result transmit81E2InNewChannelWithIsr(List<String> hexCommands) {
         if (null == hexCommands || hexCommands.isEmpty()) {
-            return new ApduResults();
+            return new Result();
         }
         return executeWithNewLogicalChannelAndSelectIsr(
-                channel -> transmit81E2Internal(channel, hexCommands),
+                channel -> transmit81E2InChannel(channel, hexCommands),
                 "在81E2专用逻辑通道上执行命令失败",
                 "在81E2专用逻辑通道上执行命令失败");
     }
@@ -1278,18 +1280,18 @@ public class SmartCard {
     }
 
     /**
-     * 批量传输核心实现（使用实例 {@link #autoPull}）。
+     * 在指定通道上批量传输命令（使用实例 {@link #autoPull}）。
      *
      * @param channel     目标通道
      * @param hexCommands 命令列表
      * @return 执行结果集合
      */
-    public synchronized ApduResults transmitInternal(CardChannel channel, List<String> hexCommands) {
-        return transmitInternal(channel, hexCommands, this.autoPull);
+    public synchronized Result transmitInChannel(CardChannel channel, List<String> hexCommands) {
+        return transmitInChannel(channel, hexCommands, this.autoPull);
     }
 
     /**
-     * 批量传输核心实现（显式指定 autoPull）。
+     * 在指定通道上批量传输命令（显式指定 autoPull）。
      *
      * <p>供"语义上必须完整拉取"的场景（如 {@link #getEid()}）覆盖实例配置。</p>
      *
@@ -1299,17 +1301,17 @@ public class SmartCard {
      * @return 执行结果集合
      * @throws UncheckedException 通道为 null、未连接、命令非法或传输失败
      */
-    public synchronized ApduResults transmitInternal(CardChannel channel, List<String> hexCommands,
+    public synchronized Result transmitInChannel(CardChannel channel, List<String> hexCommands,
                                                      boolean autoPull) {
         if (null == channel) {
             throw new UncheckedException("逻辑通道不能为空");
         }
-        ApduResults results = new ApduResults();
+        Result results = new Result();
         if (hexCommands == null) {
             return results;
         }
         for (String cmd : hexCommands) {
-            ApduResult r = transmitOn(channel, cmd, autoPull);
+            ApduResult r = transmitInChannel(channel, cmd, autoPull);
             results.add(r);
             if (!r.isSuccess()) {
                 break;
@@ -1329,7 +1331,7 @@ public class SmartCard {
      * @return 单条执行结果
      * @throws UncheckedException 通道为 null、命令为空、未连接或传输失败
      */
-    public synchronized ApduResult transmitOn(CardChannel channel, String hexCommand, boolean autoPull) {
+    public synchronized ApduResult transmitInChannel(CardChannel channel, String hexCommand, boolean autoPull) {
         if (null == channel) {
             throw new UncheckedException("逻辑通道不能为空");
         }
@@ -1339,28 +1341,28 @@ public class SmartCard {
         }
         ensureCardConnected();
         return autoPull
-                ? transmitWithAutoPull(new ApduResult(), channel, normalized)
-                : transmitWithoutAutoPull(channel, normalized);
+                ? transmitInChannelWithAutoPull(new ApduResult(), channel, normalized)
+                : transmitInChannelWithoutAutoPull(channel, normalized);
     }
 
     /**
-     * 81E2 批量传输核心实现：遍历命令列表，逐条执行，失败即中断。
+     * 在指定通道上批量执行 81E2 命令：遍历命令列表，逐条执行，失败即中断。
      *
      * @param channel     目标通道
      * @param hexCommands 81E2 命令数据列表
      * @return 执行结果集合
      * @throws UncheckedException 通道为 null
      */
-    public synchronized ApduResults transmit81E2Internal(CardChannel channel, List<String> hexCommands) {
+    public synchronized Result transmit81E2InChannel(CardChannel channel, List<String> hexCommands) {
         if (null == channel) {
             throw new UncheckedException("逻辑通道不能为空");
         }
-        ApduResults results = new ApduResults();
+        Result results = new Result();
         if (hexCommands == null) {
             return results;
         }
         for (String cmd : hexCommands) {
-            ApduResult r = transmit81E2On(channel, cmd);
+            ApduResult r = transmit81E2InChannel(channel, cmd);
             results.add(r);
             if (!r.isSuccess()) {
                 break;
@@ -1389,7 +1391,7 @@ public class SmartCard {
      * @return 合并后的执行结果
      * @throws UncheckedException 通道为 null、命令为空、非 hex、奇数长度或未连接
      */
-    public synchronized ApduResult transmit81E2On(CardChannel channel, String hexCommand) {
+    public synchronized ApduResult transmit81E2InChannel(CardChannel channel, String hexCommand) {
         if (null == channel) {
             throw new UncheckedException("逻辑通道不能为空");
         }
@@ -1436,7 +1438,7 @@ public class SmartCard {
                     + toHexByte(chunk.length() / 2)
                     + chunk + "00";
 
-            ApduResult transmitResult = transmitOn(channel, command, true);
+            ApduResult transmitResult = transmitInChannel(channel, command, true);
             // 防御：transmitResult.getRecords() 可能为 null（全参构造注入 null 等极端场景）
             if (null != transmitResult.getRecords()) {
                 records.addAll(transmitResult.getRecords());
@@ -1458,7 +1460,7 @@ public class SmartCard {
     }
 
     /**
-     * 单条传输、不启用自动拉取。
+     * 在指定通道上传输单条命令，不启用自动拉取。
      *
      * <p>若收到 {@code 6CXX}，说明 Le 错误，本方法会按 SW2 修正 Le 后重发一次原命令，
      * 而不是直接返回失败。</p>
@@ -1468,11 +1470,11 @@ public class SmartCard {
      * @return 单次响应结果
      * @throws UncheckedException 通道失效或传输失败
      */
-    public synchronized ApduResult transmitWithoutAutoPull(CardChannel channel, String hexCommand) {
+    public synchronized ApduResult transmitInChannelWithoutAutoPull(CardChannel channel, String hexCommand) {
         CommandAPDU commandApdu = convertToCommandApdu(hexCommand);
         ResponseAPDU responseApdu;
         try {
-            responseApdu = channel.transmit(commandApdu);
+            responseApdu = transmitWithChannelLock(channel, commandApdu);
         } catch (IllegalStateException e) {
             markDisconnected();
             throw new UncheckedException("通道已失效（可能卡片已被物理移除），命令" + commandApdu + "传输失败", e);
@@ -1491,7 +1493,7 @@ public class SmartCard {
             if (corrected != null) {
                 log.debug("收到 6C{}，使用修正 Le 重发原命令: {} → {}", responseApdu.getSW2(), hexCommand, corrected);
                 try {
-                    responseApdu = channel.transmit(convertToCommandApdu(corrected));
+                    responseApdu = transmitWithChannelLock(channel, convertToCommandApdu(corrected));
                 } catch (IllegalStateException e) {
                     markDisconnected();
                     throw new UncheckedException("6C 修正 Le 后通道已失效", e);
@@ -1513,8 +1515,18 @@ public class SmartCard {
     }
 
     /**
-     * 单条传输、启用自动拉取（SW1=0x61 走 GET RESPONSE；SW1=0x91 走 RETRIEVE RESPONSE；
-     * SW1=0x6C 修正 Le 后重发原命令）。
+     * 在指定通道上传输单条命令并启用自动拉取（SW1=0x61 走 GET RESPONSE；SW1=0x91 先走 FETCH，
+     * 再根据 FETCH 返回的主动式命令发送 TERMINAL RESPONSE；SW1=0x6C 修正 Le 后重发原命令）。
+     *
+     * <p><b>原子性保证</b>：方法同时持有当前实例锁与目标 {@code channel} 的监视器锁，
+     * 61xx/91xx 的整条自动处理链执行期间，其他经由本类发送的同通道命令不能穿插。</p>
+     *
+     * <p><b>81E2 例外</b>：INS=E2 的 81E2 协议继续使用 91xx + FETCH 连续拉取，
+     * 其响应不是 D0 主动式命令，因此不构造 TERMINAL RESPONSE。</p>
+     *
+     * <p><b>返回数据</b>：{@code data} 只保留原始命令的业务响应及其 61xx/81E2 拉取数据；
+     * 普通 91xx 主动式命令数据通过 {@link ApduResult#getFetchData()} 获取，TERMINAL RESPONSE
+     * 及其后续 GET RESPONSE 数据不写入 {@code data}，完整原始请求和响应仍可通过 {@code records} 追溯。</p>
      *
      * <p><b>修复点</b>：拉取命令的 CLA 不再硬编码，而是通过 {@link #applyChannelToApdu(String, int)}
      * 按 {@code channel.getChannelNumber()} 动态重写，确保拉取命令与实际通道一致。</p>
@@ -1523,9 +1535,31 @@ public class SmartCard {
      * @param channel    目标通道
      * @param hexCommand 初始命令
      * @return 累积结果
-     * @throws UncheckedException 通道失效、传输失败或超过 {@link #MAX_AUTO_PULL_COUNT}
+     * @throws UncheckedException 通道失效、传输失败、FETCH 响应非法或超过 {@link #MAX_AUTO_PULL_COUNT}
      */
-    public synchronized ApduResult transmitWithAutoPull(ApduResult result, CardChannel channel, String hexCommand) {
+    public synchronized ApduResult transmitInChannelWithAutoPull(ApduResult result, CardChannel channel, String hexCommand) {
+        if (null == channel) {
+            throw new UncheckedException("逻辑通道不能为空");
+        }
+        String normalizedInitialCommand = normalizeHex(hexCommand);
+        boolean terminalResponseEnabled = null == normalizedInitialCommand || normalizedInitialCommand.length() < 4
+                || !"E2".equalsIgnoreCase(normalizedInitialCommand.substring(2, 4));
+        synchronized (channel) {
+            return transmitInChannelWithAutoPullLocked(result, channel, hexCommand, terminalResponseEnabled);
+        }
+    }
+
+    /**
+     * 通道监视器内的自动拉取实现，调用方必须已持有 {@code channel} 的监视器锁。
+     *
+     * @param result                 已有结果
+     * @param channel                目标通道
+     * @param hexCommand             初始命令
+     * @param terminalResponseEnabled 是否在 91xx FETCH 后构造 TERMINAL RESPONSE
+     * @return 累积结果
+     */
+    private ApduResult transmitInChannelWithAutoPullLocked(ApduResult result, CardChannel channel, String hexCommand,
+                                                            boolean terminalResponseEnabled) {
         StringBuilder responseData = new StringBuilder(result.getData() != null ? result.getData() : "");
         List<ExecuteRecord> records = result.getRecords();
         if (null == records) {
@@ -1543,12 +1577,15 @@ public class SmartCard {
 
         String currentCommand = hexCommand;
         boolean isOriginalCommand = true;
+        boolean terminalResponsePending = false;
+        boolean includeInResultData = true;
+        StringBuilder pendingFetchData = new StringBuilder();
 
         for (int pullCount = 0; pullCount < MAX_AUTO_PULL_COUNT; pullCount++) {
             CommandAPDU commandApdu = convertToCommandApdu(currentCommand);
             ResponseAPDU responseApdu;
             try {
-                responseApdu = channel.transmit(commandApdu);
+                responseApdu = transmitWithChannelLock(channel, commandApdu);
             } catch (IllegalStateException e) {
                 markDisconnected();
                 throw new UncheckedException(
@@ -1563,7 +1600,14 @@ public class SmartCard {
                 throw new UncheckedException("命令" + commandApdu + "传输失败", e);
             }
 
-            responseData.append(Hex.bytesToHex(responseApdu.getData()));
+            String responseFrameData = Hex.bytesToHex(responseApdu.getData());
+            if (includeInResultData) {
+                responseData.append(responseFrameData);
+            }
+            if (terminalResponsePending) {
+                // 一个主动式命令可能由 FETCH 和后续 GET RESPONSE 分多帧返回，组包必须使用完整数据。
+                pendingFetchData.append(responseFrameData);
+            }
             records.add(new ExecuteRecord(currentCommand, Hex.bytesToHex(responseApdu.getBytes())));
 
             int sw1 = responseApdu.getSW1();
@@ -1581,7 +1625,12 @@ public class SmartCard {
                         continue;
                     }
                 }
-                log.debug("收到 6C{}，但无法修正 Le（命令结构不支持），视为完成", sw2);
+                if (terminalResponsePending) {
+                    log.error("FETCH 阶段遭遇 Le 错误 6C{}，终端未能回复 TERMINAL RESPONSE，"
+                            + "UICC 主动式会话可能仍处于等待状态", String.format("%02X", sw2));
+                } else {
+                    log.debug("收到 6C{}，但无法修正 Le（命令结构不支持），视为完成", sw2);
+                }
                 return result;
             }
 
@@ -1592,15 +1641,30 @@ public class SmartCard {
             }
 
             if (sw1 == SW1_RETRIEVE) {
+                if (pendingFetchData.length() > 0) {
+                    log.warn("协议异常：上一轮 FETCH 尚未完成又收到 91{}，丢弃已累积的 {} 字节数据，"
+                            + "未发送 TERMINAL RESPONSE", String.format("%02X", sw2), pendingFetchData.length() / 2);
+                }
                 log.debug("检测到SW1=0x91，执行第{}次自动拉取（通道{}）", pullCount + 1, channelNumber);
                 currentCommand = applyChannelToApdu(
                         RETRIEVE_RESPONSE_PREFIX + toHexByte(sw2), channelNumber);
+                terminalResponsePending = terminalResponseEnabled;
+                includeInResultData = !terminalResponseEnabled;
+                pendingFetchData.setLength(0);
                 isOriginalCommand = false;
             } else if (sw1 == SW1_MORE_DATA) {
                 log.debug("检测到SW1=0x61，执行第{}次自动拉取（通道{}）", pullCount + 1, channelNumber);
                 currentCommand = applyChannelToApdu(
                         GET_RESPONSE_PREFIX + toHexByte(sw2), channelNumber);
                 isOriginalCommand = false;
+            } else if (terminalResponsePending && sw1 == SW1_SUCCESS) {
+                String fetchData = pendingFetchData.toString();
+                currentCommand = applyChannelToApdu(buildTerminalResponseCommand(fetchData), channelNumber);
+                terminalResponsePending = false;
+                includeInResultData = false;
+                pendingFetchData.setLength(0);
+                isOriginalCommand = false;
+                log.debug("8012 FETCH 成功，构造 8014 TERMINAL RESPONSE（通道{}）", channelNumber);
             } else {
                 log.debug("命令执行完成，SW1=0x{}, SW2=0x{}",
                         Integer.toHexString(sw1), Integer.toHexString(sw2));
@@ -1608,6 +1672,91 @@ public class SmartCard {
             }
         }
         throw new UncheckedException("自动拉取次数超过限制(" + MAX_AUTO_PULL_COUNT + ")，可能存在异常");
+    }
+
+    /**
+     * 根据 8012 FETCH 返回的主动式命令构造 8014 TERMINAL RESPONSE。
+     *
+     * <p>8014 用于向 UICC 报告上一条主动式命令在终端侧的处理结果，短格式 APDU 结构为
+     * {@code 80 14 00 00 Lc Data}：</p>
+     * <ul>
+     *     <li>{@code CLA=80}：基础类别字节，返回后由调用方按实际逻辑通道重写；</li>
+     *     <li>{@code INS=14}：TERMINAL RESPONSE；</li>
+     *     <li>{@code P1=00、P2=00}：固定值；</li>
+     *     <li>{@code Lc}：Data 的字节数，不包含 CLA、INS、P1、P2 和 Lc 自身。</li>
+     * </ul>
+     *
+     * <p>Data 由以下三个 TLV 数据对象顺序组成：</p>
+     * <ul>
+     *     <li>Command Details（{@code 81}）：从 D0 主动式命令中原样复制，保留命令编号、类型和限定符；</li>
+     *     <li>Device Identities（{@code 82}）：交换原命令的源和目标设备，例如 UICC→ME 的
+     *     {@code 8182} 反转为 ME→UICC 的 {@code 8281}；</li>
+     *     <li>Result（{@code 83}）：当前实现按需求固定追加 {@code 830100}，表示
+     *     Command performed successfully，不代表已执行拨号、显示等具体业务动作。</li>
+     * </ul>
+     *
+     * <p>示例：</p>
+     * <pre>{@code
+     * FETCH 数据：D00D8103010500820281829902090A
+     * 8014 命令：801400000C810301050082028281830100
+     * }</pre>
+     *
+     * @param hexCommandData FETCH 及其后续 GET RESPONSE 累积的主动式命令 TLV（不含 SW1/SW2）
+     * @return 完整的 8014 APDU 十六进制命令，CLA 后续按实际通道重写
+     * @throws UncheckedException 数据为空、TLV 非法或缺少必要标签
+     */
+    private static String buildTerminalResponseCommand(String hexCommandData) {
+        String normalized = normalizeHex(hexCommandData);
+        if (null == normalized || normalized.isEmpty() || !Hex.isHex(normalized) || normalized.length() % 2 != 0) {
+            throw new UncheckedException("8012 FETCH 响应数据为空或不是合法十六进制，无法构造 8014 TERMINAL RESPONSE");
+        }
+
+        TLV.TlvResult outer = TLV.parseTopLevelTlv(normalized);
+        if (!outer.isSuccess() || outer.nodes().size() != 1 || !outer.remain().isEmpty()
+                || !"D0".equals(outer.nodes().get(0).tag())) {
+            throw new UncheckedException("8012 FETCH 响应不是完整的 D0 主动式命令 TLV，无法构造 8014 TERMINAL RESPONSE");
+        }
+        TLV.TlvResult commandContent = outer.nodes().get(0).children();
+        if (!commandContent.isSuccess() || !commandContent.remain().isEmpty()) {
+            throw new UncheckedException("8012 FETCH 主动式命令 TLV 内容不完整，无法构造 8014 TERMINAL RESPONSE");
+        }
+
+        TLV.TlvNode commandDetails = null;
+        TLV.TlvNode deviceIdentities = null;
+        for (TLV.TlvNode node : commandContent.nodes()) {
+            if ("81".equals(node.tag()) && node.value().length() == 6) {
+                commandDetails = node;
+            } else if ("82".equals(node.tag()) && node.value().length() == 4) {
+                deviceIdentities = node;
+            }
+        }
+        if (null == commandDetails || null == deviceIdentities) {
+            throw new UncheckedException("8012 FETCH 响应缺少有效的 Command Details(81) 或 Device Identities(82)，"
+                    + "无法构造 8014 TERMINAL RESPONSE");
+        }
+
+        String devices = deviceIdentities.value();
+        // 原命令描述 UICC 向 ME 发起的主动式命令，终端响应必须反转通信双方。
+        String reversedDevices = devices.substring(2, 4) + devices.substring(0, 2);
+        String responseData = commandDetails.encode()
+                + TLV.toTLV("82", reversedDevices)
+                + TLV.toTLV("83", "00");
+        // Lc 只计算 Command Details、Device Identities 和 Result 三个 TLV 的总字节数。
+        return "80140000" + toHexByte(responseData.length() / 2) + responseData;
+    }
+
+    /**
+     * 在通道监视器内发送物理 APDU，与自动拉取链共用同一把通道锁。
+     *
+     * @param channel     目标通道
+     * @param commandApdu 待发送命令
+     * @return 卡片响应
+     * @throws CardException 底层通讯异常
+     */
+    private static ResponseAPDU transmitWithChannelLock(CardChannel channel, CommandAPDU commandApdu) throws CardException {
+        synchronized (channel) {
+            return channel.transmit(commandApdu);
+        }
     }
 
     /**
@@ -1655,7 +1804,7 @@ public class SmartCard {
 
             final int channelNumber = channel.getChannelNumber();
             String selectCommand = applyChannelToApdu(COMMAND_SELECT_ISR, channelNumber);
-            ApduResult selectResult = transmitOn(channel, selectCommand, true);
+            ApduResult selectResult = transmitInChannel(channel, selectCommand, true);
             if (!selectResult.isSuccess()) {
                 throw new UncheckedException(
                         "在新逻辑通道上选择ISR应用失败:" + selectResult.getData() + ",sw:" + selectResult.swHex());
@@ -1722,12 +1871,12 @@ public class SmartCard {
     }
 
     /**
-     * APDU 批量结果容器，继承 {@link ArrayList}{@code <ApduResult>}。
+     * APDU 批量执行结果容器，继承 {@link ArrayList}{@code <ApduResult>}，每个元素为一条命令的 {@link ApduResult}。
      *
      * <p>关键读写方法均加 {@code synchronized}；如用户在多线程中遍历，
      * 建议配合 {@code Collections.synchronizedList(...)} 使用。</p>
      */
-    public static class ApduResults extends ArrayList<ApduResult> {
+    public static class Result extends ArrayList<ApduResult> {
 
         /**
          * 序列化版本号
@@ -1799,7 +1948,7 @@ public class SmartCard {
      * <p>包含响应数据、状态字（SW1/SW2）、以及本次命令链上的所有请求/响应记录。</p>
      *
      * <p>注意：Lombok 生成的 getter/setter 未加 {@code synchronized}，
-     * 并发访问请在外层保护；本类只对 {@code addRecord / addRecords / isSuccess / swHex / toString}
+     * 并发访问请在外层保护；本类只对 {@code addRecord / addRecords / getFetchData / isSuccess / swHex / toString}
      * 等关键方法提供同步。</p>
      */
     @Data
@@ -1819,7 +1968,11 @@ public class SmartCard {
         private List<ExecuteRecord> records = new ArrayList<>();
 
         /**
-         * 拼接后的响应数据（十六进制字符串，不含状态字）
+         * 原始命令的业务响应数据（十六进制字符串，不含状态字）。
+         *
+         * <p>包含原命令及其 61xx/81E2 拉取数据；不包含普通 91xx 主动式命令的 FETCH、
+         * TERMINAL RESPONSE 及其后续 GET RESPONSE 数据。主动式命令数据通过 {@link #getFetchData()}
+         * 获取，完整原始报文保存在 {@link #records}。</p>
          */
         private String data;
 
@@ -1866,6 +2019,65 @@ public class SmartCard {
             }
             this.records.addAll(records);
             return this;
+        }
+
+        /**
+         * 获取普通 91xx 主动式命令的 FETCH 数据（十六进制字符串，不含状态字）。
+         *
+         * <p>本方法从 {@link #records} 派生数据，不新增持久字段。仅当 FETCH 周期后出现
+         * TERMINAL RESPONSE 请求时，才将该周期的数据追加到返回值，因此：</p>
+         * <ul>
+         *     <li>包含 FETCH 及其 61xx GET RESPONSE 续帧的完整数据；</li>
+         *     <li>多个完整 FETCH 周期按执行顺序拼接；</li>
+         *     <li>不包含原始命令、TERMINAL RESPONSE 及其后续 GET RESPONSE 的响应数据；</li>
+         *     <li>不包含 81E2/eID 数据，也不包含异常重复 91xx 时被丢弃的不完整分片；</li>
+         *     <li>未进入 TERMINAL RESPONSE 的残缺周期不会追加到返回值，原始报文仍保留在 records。</li>
+         * </ul>
+         *
+         * <p>旧版本从 {@link #data} 中解析 D0 主动式命令的调用方，应迁移到本方法；
+         * {@link #data} 继续只表示原始命令业务数据。</p>
+         *
+         * @return 普通主动式命令 FETCH 数据；records 为 null、为空或无完整普通 FETCH 周期时返回空字符串
+         */
+        public synchronized String getFetchData() {
+            if (null == this.records || this.records.isEmpty()) {
+                return "";
+            }
+            StringBuilder fetchData = new StringBuilder();
+            StringBuilder pendingFetchData = new StringBuilder();
+            boolean fetchPending = false;
+            for (ExecuteRecord record : this.records) {
+                if (null == record) {
+                    fetchPending = false;
+                    pendingFetchData.setLength(0);
+                    continue;
+                }
+                String request = normalizeHex(record.getRequest());
+                if (null == request || request.length() < 4 || !Hex.isHex(request)) {
+                    fetchPending = false;
+                    pendingFetchData.setLength(0);
+                    continue;
+                }
+                String response = normalizeHex(record.getResponse());
+                String responseData = null != response && response.length() >= 4 && Hex.isHex(response)
+                        ? response.substring(0, response.length() - 4) : "";
+                String instruction = request.substring(2, 4);
+                if ("12".equalsIgnoreCase(instruction)) {
+                    // 新 FETCH 表示新周期；若上一周期未完成，其半帧与自动拉取流程一样被丢弃。
+                    pendingFetchData.setLength(0);
+                    pendingFetchData.append(responseData);
+                    fetchPending = true;
+                } else if (fetchPending && "C0".equalsIgnoreCase(instruction)) {
+                    pendingFetchData.append(responseData);
+                } else {
+                    if (fetchPending && "14".equalsIgnoreCase(instruction)) {
+                        fetchData.append(pendingFetchData);
+                    }
+                    fetchPending = false;
+                    pendingFetchData.setLength(0);
+                }
+            }
+            return fetchData.toString();
         }
 
         /**
