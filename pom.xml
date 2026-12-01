@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.yishuifengxiao.common</groupId>
     <artifactId>common-tool</artifactId>
-    <version>BUILD-SNAPSHOT</version>
+    <version>9.1.3</version>
     <packaging>jar</packaging>
     <description>本工具包主要集成了目前在项目开发过程中个人经常会使用到的一些工具类，对工具类进行了一下简单的封装
     </description>
@@ -45,10 +45,14 @@
         <version>4.1.0</version>
     </parent>
     <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+        <maven.compiler.encoding>UTF-8</maven.compiler.encoding>
         <maven.source.version>21</maven.source.version>
         <maven.target.version>21</maven.target.version>
         <jsoup.version>1.23.1</jsoup.version>
         <dom4j.version>2.2.0</dom4j.version>
+        <poi.version>5.2.5</poi.version>
         <lombok.version>1.18.46</lombok.version>
         <logback.version>1.5.11</logback.version>
         <maven-compiler-plugin.version>3.12.1</maven-compiler-plugin.version>
@@ -56,8 +60,8 @@
         <maven-release-plugin.version>3.0.1</maven-release-plugin.version>
         <central-publishing-maven-plugin.version>0.9.0</central-publishing-maven-plugin.version>
         <maven-gpg-plugin.version>3.1.0</maven-gpg-plugin.version>
-        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <mockito.version>4.6.1</mockito.version>
+
     </properties>
     <dependencies>
         <dependency>
@@ -99,6 +103,19 @@
             <groupId>org.dom4j</groupId>
             <artifactId>dom4j</artifactId>
             <version>${dom4j.version}</version>
+        </dependency>
+        <!-- Apache POI -->
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi</artifactId>
+            <version>${poi.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi-ooxml</artifactId>
+            <version>${poi.version}</version>
+            <optional>true</optional>
         </dependency>
         <dependency>
             <groupId>com.jayway.jsonpath</groupId>
@@ -182,6 +199,18 @@
             <artifactId>junit-jupiter-api</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 让 JUnit4 风格测试在 JUnit Platform（Surefire）下被真正执行 -->
+        <dependency>
+            <groupId>org.junit.vintage</groupId>
+            <artifactId>junit-vintage-engine</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- H2JdbcIntegrationTest 需要真实 H2 驱动 -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
 
 
     </dependencies>
@@ -201,9 +230,12 @@
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.11.2</version>
                         <configuration>
+                            <encoding>UTF-8</encoding>
+                            <docencoding>UTF-8</docencoding>
+                            <charset>UTF-8</charset>
                             <additionalJOptions>
-                                <!--                                <additionalJOption>-Xdoclint:none</additionalJOption>-->
                                 <additionalJOption>-Xdoclint:-missing</additionalJOption>
                             </additionalJOptions>
                         </configuration>
@@ -311,8 +343,10 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-javadoc-plugin</artifactId>
                         <configuration>
+                            <encoding>UTF-8</encoding>
+                            <docencoding>UTF-8</docencoding>
+                            <charset>UTF-8</charset>
                             <additionalJOptions>
-                                <!--                                <additionalJOption>-Xdoclint:none</additionalJOption>-->
                                 <additionalJOption>-Xdoclint:-missing</additionalJOption>
                             </additionalJOptions>
                         </configuration>

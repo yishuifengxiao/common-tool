@@ -1,13 +1,35 @@
 package com.yishuifengxiao.common.tool.smartcard;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.yishuifengxiao.common.tool.exception.UncheckedException;
+import com.yishuifengxiao.common.tool.lang.Hex;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
+import javax.smartcardio.Card;
+import javax.smartcardio.CardChannel;
+import javax.smartcardio.CardException;
 import javax.smartcardio.CommandAPDU;
+import javax.smartcardio.ResponseAPDU;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 /**
  * SmartCard单元测试类
@@ -16,6 +38,26 @@ import static org.junit.Assert.*;
 public class SmartCardTest {
 
     private SmartCard smartCard;
+
+    /**
+     * 91xx测试使用的TERMINAL PROFILE命令
+     */
+    private static final String TERMINAL_PROFILE = "8010000022FFFFFFFFFFFFFF1FFFFF0302FFFF9FFFEFDFFF0FFF0FFFFF0FFF03003F7FFF03FFFF20";
+
+    /**
+     * 91xx后的FETCH命令
+     */
+    private static final String FETCH_COMMAND = "801200000F";
+
+    /**
+     * FETCH返回的SET UP EVENT LIST主动式命令数据
+     */
+    private static final String FETCH_DATA = "D00D8103010500820281829902090A";
+
+    /**
+     * 根据FETCH数据构造的TERMINAL RESPONSE命令
+     */
+    private static final String TERMINAL_RESPONSE = "801400000C810301050082028281830100";
 
     @Before
     public void setUp() {
@@ -331,6 +373,27 @@ public class SmartCardTest {
     }
 
     /**
+     * 测试getFetchData的空记录、多周期及非法记录边界
+     */
+    @Test
+    public void testApduResult_GetFetchDataBoundaries() {
+        assertEquals("", new SmartCard.ApduResult().getFetchData());
+        assertEquals("", new SmartCard.ApduResult(null, null, 0x90, 0x00).getFetchData());
+
+        SmartCard.ApduResult result = new SmartCard.ApduResult().addRecords(Arrays.asList(
+                new SmartCard.ExecuteRecord(TERMINAL_PROFILE, "910F"),
+                new SmartCard.ExecuteRecord(FETCH_COMMAND, "D001AA9000"),
+                new SmartCard.ExecuteRecord(TERMINAL_RESPONSE, "9000"),
+                new SmartCard.ExecuteRecord(TERMINAL_PROFILE, "910F"),
+                new SmartCard.ExecuteRecord(FETCH_COMMAND, "D001BB9000"),
+                new SmartCard.ExecuteRecord(TERMINAL_RESPONSE, "9000"),
+                null,
+                new SmartCard.ExecuteRecord("INVALID", FETCH_DATA + "9000")));
+
+        assertEquals("D001AAD001BB", result.getFetchData());
+    }
+
+    /**
      * 测试未连接时获取读卡器名称返回空列表
      */
     @Test
@@ -383,6 +446,453 @@ public class SmartCardTest {
     @Test(expected = UncheckedException.class)
     public void testTransmitWithNewLogicalChannel_NotConnected() {
         smartCard.transmitInNewChannel("00A4040010");
+    }
+
+    /**
+     * 测试91xx依次触发8012 FETCH和8014 TERMINAL RESPONSE
+     */
+    @Test
+    public void testTransmitInCurrentChannel_91FetchThenTerminalResponse() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("910F"), response(FETCH_DATA + "9000"), response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(3)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_PROFILE), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes(FETCH_COMMAND), captor.getAllValues().get(1).getBytes());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_RESPONSE), captor.getAllValues().get(2).getBytes());
+        assertTrue(result.getData().isEmpty());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertEquals(3, result.getRecords().size());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试FETCH数据经61xx分片时，使用FETCH和GET RESPONSE的完整数据构造8014
+     */
+    @Test
+    public void testTransmitInCurrentChannel_91FetchWith61Continuation() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("910F"),
+                response("D00D810301610A"),
+                response("0500820281829902090A9000"),
+                response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(4)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_PROFILE), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes(FETCH_COMMAND), captor.getAllValues().get(1).getBytes());
+        assertArrayEquals(Hex.hexToBytes("00C000000A"), captor.getAllValues().get(2).getBytes());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_RESPONSE), captor.getAllValues().get(3).getBytes());
+        assertTrue(result.getData().isEmpty());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertEquals(4, result.getRecords().size());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试data只保留原始命令业务数据，FETCH通过getFetchData获取，原始报文仍可从records追溯
+     */
+    @Test
+    public void testTransmitInCurrentChannel_91DataContainsOnlyOriginalBusinessData() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("AABB910F"), response(FETCH_DATA + "9000"), response("CCDD9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+
+        assertEquals("AABB", result.getData());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertEquals(FETCH_DATA + "9000", result.getRecords().get(1).getResponse());
+        assertEquals("CCDD9000", result.getRecords().get(2).getResponse());
+        verify(channel, times(3)).transmit(any(CommandAPDU.class));
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试81E2协议保持原有91xx连续FETCH行为，不错误追加8014
+     */
+    @Test
+    public void testTransmit81E2InChannel_91DoesNotSendTerminalResponse() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("9102"), response("BF3E015A9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmit81E2InChannel(channel, "0102");
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes("81E29100020102"), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes("8012000002"), captor.getAllValues().get(1).getBytes());
+        assertEquals("BF3E015A", result.getData());
+        assertEquals("", result.getFetchData());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试多分包 81E2 构造：中间包与最后一包都不追加 Le，与 COMMAND_EID 的 case 3 形态一致。
+     */
+    @Test
+    public void testTransmit81E2InChannel_MultiChunkHasNoLe() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("9000"), response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+        String payload = "AB".repeat(256);
+
+        card.transmit81E2InChannel(channel, payload);
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertEquals("81E21100FF" + "AB".repeat(255),
+                Hex.bytesToHex(captor.getAllValues().get(0).getBytes()));
+        assertEquals("81E2910101AB",
+                Hex.bytesToHex(captor.getAllValues().get(1).getBytes()));
+    }
+
+    /**
+     * 测试 ES10 STORE DATA（INS=E2）返回 91xx 且 FETCH 为完整 D0 时，仍构造 8014，
+     * 且 D0 数据不写入业务 data。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_Es10StoreData91SendsTerminalResponse() throws Exception {
+        String storeData = "81E2910003BF2200";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("BF2203800101" + "9110"),
+                response(FETCH_DATA + "9000"),
+                response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(storeData).first();
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(3)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(storeData), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes("8012000010"), captor.getAllValues().get(1).getBytes());
+        assertArrayEquals(Hex.hexToBytes(TERMINAL_RESPONSE), captor.getAllValues().get(2).getBytes());
+        assertEquals("BF2203800101", result.getData());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试 ES10 的 case-3 命令收到 6Cxx 时不会把最后一个数据字节当作 Le 覆盖。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_Es10WrongLeCase3DoesNotOverwriteData() throws Exception {
+        String storeData = "81E2910003BF2200";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("6C10"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(storeData).first();
+
+        assertFalse(result.isSuccess());
+        assertEquals("6C10", result.swHex());
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(1)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes(storeData), captor.getAllValues().get(0).getBytes());
+    }
+
+    /**
+     * 测试短格式 case-4 命令收到 6Cxx 时按 SW2 修正最后一个字节的 Le。
+     */
+    @Test
+    public void testTransmitInChannelWithoutAutoPull_WrongLeCase4ReplacesLe() throws Exception {
+        String command = "80CA000004AABBCCDD00";
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("6C08"), response("9000"));
+        SmartCard card = new SmartCard(false, channel);
+
+        SmartCard.ApduResult result = card.transmitInChannelWithoutAutoPull(channel, command);
+
+        assertEquals("9000", result.swHex());
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes("80CA000004AABBCCDD08"),
+                captor.getAllValues().get(1).getBytes());
+    }
+
+    /**
+     * 测试传输抛 CardException 时复位连接状态，使后续可触发自动重连。
+     */
+    @Test
+    public void testTransmitInCurrentChannel_CardExceptionResetsConnectionState() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenThrow(new CardException("reader removed"));
+        SmartCard card = new SmartCard(true, channel);
+        assertTrue(card.isConnected());
+
+        try {
+            card.transmitInCurrentChannel(TERMINAL_PROFILE);
+            fail("CardException 应抛出 UncheckedException");
+        } catch (UncheckedException e) {
+            assertTrue(e.getMessage().contains("传输失败"));
+        }
+        assertFalse(card.isConnected());
+    }
+
+    /**
+     * 测试 resetIsrSelection 复位标记后，下一次选择会重新发送 SELECT。
+     */
+    @Test
+    public void testResetIsrSelection_ForcesReselect() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        SmartCard card = new SmartCard(false, channel);
+
+        card.selectIsr();
+        card.selectIsr();
+        verify(channel, times(1)).transmit(any(CommandAPDU.class));
+
+        card.resetIsrSelection();
+        card.selectIsr();
+        verify(channel, times(2)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 测试61xx只执行GET RESPONSE，不发送8014，且整个响应链持有通道锁
+     */
+    @Test
+    public void testTransmitInCurrentChannel_61GetResponseWithChannelLock() throws Exception {
+        CardChannel channel = mockChannel();
+        List<ResponseAPDU> responses = Arrays.asList(response("6102"), response("ABCD9000"));
+        List<Boolean> lockStates = new ArrayList<>();
+        when(channel.transmit(any(CommandAPDU.class))).thenAnswer(invocation -> {
+            lockStates.add(Thread.holdsLock(channel));
+            return responses.get(lockStates.size() - 1);
+        });
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel("00A4040000").first();
+
+        ArgumentCaptor<CommandAPDU> captor = ArgumentCaptor.forClass(CommandAPDU.class);
+        verify(channel, times(2)).transmit(captor.capture());
+        assertArrayEquals(Hex.hexToBytes("00A4040000"), captor.getAllValues().get(0).getBytes());
+        assertArrayEquals(Hex.hexToBytes("00C0000002"), captor.getAllValues().get(1).getBytes());
+        assertEquals(Arrays.asList(true, true), lockStates);
+        assertEquals("ABCD", result.getData());
+        assertEquals("", result.getFetchData());
+        assertTrue(result.isSuccess());
+    }
+
+    /**
+     * 测试FETCH数据缺少必要TLV标签时拒绝发送伪造的8014
+     */
+    @Test
+    public void testTransmitInCurrentChannel_InvalidFetchData() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("910F"), response("D0038101009000"));
+        SmartCard card = new SmartCard(true, channel);
+
+        try {
+            card.transmitInCurrentChannel(TERMINAL_PROFILE);
+            fail("非法FETCH数据应抛出异常");
+        } catch (UncheckedException e) {
+            assertTrue(e.getMessage().contains("8014 TERMINAL RESPONSE"));
+        }
+
+        verify(channel, times(2)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 测试FETCH返回失败状态时保留原失败结果且不发送8014
+     */
+    @Test
+    public void testTransmitInCurrentChannel_FetchFailureReturnsFailure() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("9102"), response("6A88"));
+        SmartCard card = new SmartCard(true, channel);
+
+        SmartCard.ApduResult result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+
+        assertFalse(result.isSuccess());
+        assertEquals("6A88", result.swHex());
+        verify(channel, times(2)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 测试FETCH返回6Cxx时保留失败状态、不发送8014，并避免污染业务data
+     */
+    @Test
+    public void testTransmitInCurrentChannel_FetchWrongLeReturnsFailure() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(response("910F"), response("6C0F"));
+        SmartCard card = new SmartCard(true, channel);
+        Logger logger = (Logger) LoggerFactory.getLogger(SmartCard.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        SmartCard.ApduResult result;
+        try {
+            result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+        }
+
+        assertFalse(result.isSuccess());
+        assertEquals("6C0F", result.swHex());
+        assertTrue(result.getData().isEmpty());
+        assertTrue(logs.list.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                && event.getFormattedMessage().contains("未能回复 TERMINAL RESPONSE")));
+        verify(channel, times(2)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 测试FETCH分片尚未完成又收到91xx时记录WARN，并仅使用新一轮完整FETCH数据组包
+     */
+    @Test
+    public void testTransmitInCurrentChannel_Repeated91DiscardsPartialFetchWithWarning() throws Exception {
+        CardChannel channel = mockChannel();
+        when(channel.transmit(any(CommandAPDU.class))).thenReturn(
+                response("910F"),
+                response("D00D810301610A"),
+                response("910F"),
+                response(FETCH_DATA + "9000"),
+                response("9000"));
+        SmartCard card = new SmartCard(true, channel);
+        Logger logger = (Logger) LoggerFactory.getLogger(SmartCard.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        SmartCard.ApduResult result;
+        try {
+            result = card.transmitInCurrentChannel(TERMINAL_PROFILE).first();
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+        }
+
+        assertTrue(result.isSuccess());
+        assertTrue(result.getData().isEmpty());
+        assertEquals(FETCH_DATA, result.getFetchData());
+        assertEquals(5, result.getRecords().size());
+        assertTrue(logs.list.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getFormattedMessage().contains("丢弃已累积的 5 字节数据")));
+        verify(channel, times(5)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 测试两个SmartCard实例共用通道时，其他命令不能穿插91xx自动处理链
+     */
+    @Test
+    public void testTransmitInCurrentChannel_91ChainPreventsInterleaving() throws Exception {
+        CardChannel channel = mockChannel();
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch fetchEntered = new CountDownLatch(1);
+        CountDownLatch allowFetch = new CountDownLatch(1);
+        when(channel.transmit(any(CommandAPDU.class))).thenAnswer(invocation -> {
+            CommandAPDU command = invocation.getArgument(0);
+            String request = Hex.bytesToHex(command.getBytes());
+            requests.add(request);
+            if (TERMINAL_PROFILE.equals(request)) {
+                return response("910F");
+            }
+            if (FETCH_COMMAND.equals(request)) {
+                fetchEntered.countDown();
+                if (!allowFetch.await(5, TimeUnit.SECONDS)) {
+                    throw new TimeoutException("等待FETCH放行超时");
+                }
+                return response(FETCH_DATA + "9000");
+            }
+            return response("9000");
+        });
+        SmartCard autoPullCard = new SmartCard(true, channel);
+        SmartCard otherCard = new SmartCard(false, channel);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        Future<?> autoPullFuture;
+        Future<?> otherFuture = null;
+        try {
+            autoPullFuture = executor.submit(() -> autoPullCard.transmitInCurrentChannel(TERMINAL_PROFILE));
+            assertTrue("未进入FETCH", fetchEntered.await(5, TimeUnit.SECONDS));
+            CountDownLatch otherStarted = new CountDownLatch(1);
+            otherFuture = executor.submit(() -> {
+                otherStarted.countDown();
+                return otherCard.transmitInCurrentChannel("00A4040000");
+            });
+            assertTrue(otherStarted.await(5, TimeUnit.SECONDS));
+            try {
+                otherFuture.get(200, TimeUnit.MILLISECONDS);
+                fail("其他命令在91xx处理链完成前穿插执行");
+            } catch (TimeoutException expected) {
+                // 预期：其他命令必须等待通道锁
+            }
+            allowFetch.countDown();
+            autoPullFuture.get(5, TimeUnit.SECONDS);
+            otherFuture.get(5, TimeUnit.SECONDS);
+        } finally {
+            allowFetch.countDown();
+            executor.shutdownNow();
+        }
+
+        assertEquals(Arrays.asList(TERMINAL_PROFILE, FETCH_COMMAND, TERMINAL_RESPONSE, "00A4040000"), requests);
+    }
+
+    /**
+     * 测试各传输入口在空命令时返回空Result，且不要求已连接
+     */
+    @Test
+    public void testTransmitMethods_EmptyCommands() {
+        List<SmartCard.Result> results = java.util.Arrays.asList(
+                smartCard.transmitInCurrentChannel((String[]) null),
+                smartCard.transmitInCurrentChannel(java.util.Collections.emptyList()),
+                smartCard.transmitInNewChannel((String[]) null),
+                smartCard.transmitInNewChannel(java.util.Collections.emptyList()),
+                smartCard.transmitInNewChannelWithIsr((String[]) null),
+                smartCard.transmitInNewChannelWithIsr(java.util.Collections.emptyList()),
+                smartCard.transmit81E2InCurrentChannel((String[]) null),
+                smartCard.transmit81E2InCurrentChannel(java.util.Collections.emptyList()),
+                smartCard.transmit81E2InNewChannelWithIsr((String[]) null),
+                smartCard.transmit81E2InNewChannelWithIsr(java.util.Collections.emptyList()));
+
+        assertEquals(10, results.size());
+        for (SmartCard.Result result : results) {
+            assertNotNull(result);
+            assertTrue(result.isEmpty());
+            assertNull(result.first());
+            assertNull(result.last());
+            assertTrue(result.isAllSuccess());
+            assertFalse(result.isAnyFailure());
+        }
+    }
+
+    /**
+     * 测试Result汇总成功和失败的单条APDU结果
+     */
+    @Test
+    public void testResult_MixedResults() {
+        SmartCard.ApduResult success = new SmartCard.ApduResult().setSw1(0x90).setSw2(0x00);
+        SmartCard.ApduResult failure = new SmartCard.ApduResult().setSw1(0x6A).setSw2(0x82);
+        SmartCard.Result results = new SmartCard.Result();
+
+        results.add(success);
+        results.add(failure);
+
+        assertEquals(2, results.size());
+        assertSame(success, results.first());
+        assertSame(failure, results.last());
+        assertFalse(results.isAllSuccess());
+        assertTrue(results.isAnyFailure());
+    }
+
+    /**
+     * 测试未连接时在当前绑定通道上执行命令抛出异常
+     */
+    @Test(expected = UncheckedException.class)
+    public void testTransmitInCurrentChannel_NotConnected() {
+        smartCard.transmitInCurrentChannel("00A4040010");
     }
 
     /**
@@ -532,5 +1042,56 @@ public class SmartCardTest {
 
         // 验证可以实现Serializable接口
         assertTrue(record instanceof java.io.Serializable);
+    }
+
+    /**
+     * selectIsr 对同一通道只发送一次 SELECT；通道失效重开后在新通道上重新选择一次。
+     */
+    @Test
+    public void testSelectIsr_OncePerChannelAndReselectAfterReopen() throws Exception {
+        Card card = mock(Card.class);
+        CardChannel first = mock(CardChannel.class);
+        when(first.getCard()).thenReturn(card);
+        when(first.getChannelNumber()).thenReturn(0);
+        when(first.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        CardChannel second = mock(CardChannel.class);
+        when(second.getCard()).thenReturn(card);
+        when(second.getChannelNumber()).thenReturn(1);
+        when(second.transmit(any(CommandAPDU.class))).thenReturn(response("9000"));
+        when(card.openLogicalChannel()).thenReturn(second);
+
+        SmartCard sc = new SmartCard(false, first);
+        sc.selectIsr();
+        sc.selectIsr();
+        verify(first, times(1)).transmit(any(CommandAPDU.class));
+
+        // 模拟绑定通道失效：cardChannel() 会释放旧通道并重新打开
+        when(first.getChannelNumber()).thenThrow(new IllegalStateException("closed"));
+        sc.selectIsr();
+        sc.selectIsr();
+        verify(second, times(1)).transmit(any(CommandAPDU.class));
+    }
+
+    /**
+     * 创建可用于构造SmartCard的模拟通道。
+     *
+     * @return 模拟通道，默认通道号为0
+     */
+    private static CardChannel mockChannel() {
+        CardChannel channel = mock(CardChannel.class);
+        Card card = mock(Card.class);
+        when(channel.getCard()).thenReturn(card);
+        when(channel.getChannelNumber()).thenReturn(0);
+        return channel;
+    }
+
+    /**
+     * 根据完整响应十六进制串创建ResponseAPDU。
+     *
+     * @param hexResponse 响应数据与状态字
+     * @return 响应对象
+     */
+    private static ResponseAPDU response(String hexResponse) {
+        return new ResponseAPDU(Hex.hexToBytes(hexResponse));
     }
 }

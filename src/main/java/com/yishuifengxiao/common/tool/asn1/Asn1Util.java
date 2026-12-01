@@ -75,7 +75,7 @@ public class Asn1Util {
             };
 
     /**
-     * 查找类中的 writePdu 实例方法
+     * 查找类中的 writePdu 方法，支持静态和实例方法
      *
      * @param type 目标类型
      * @return writePdu 方法
@@ -86,10 +86,6 @@ public class Asn1Util {
         Method fallback = null;
         for (Method method : type.getMethods()) {
             if (!"writePdu".equals(method.getName())) {
-                continue;
-            }
-            // 排除静态方法，避免误匹配静态同名方法
-            if (java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
                 continue;
             }
             Class<?>[] paramTypes = method.getParameterTypes();
@@ -229,8 +225,9 @@ public class Asn1Util {
      * 将指定对象序列化为十六进制字符串。该方法通过反射调用对象的 writePdu 方法，
      * 并使用 BER 编码将对象写入字节流，最后转换为十六进制字符串表示。
      *
-     * @param object 要序列化的对象，必须实现 writePdu 方法且不能为 null
+     * @param object 要序列化的对象，为 null 时返回空字符串，否则目标类必须提供静态或实例 writePdu 方法
      * @return 序列化后的十六进制字符串
+     * @throws UncheckedException 当 writePdu 不存在、无法访问或调用失败时抛出
      */
     public static String toHexString(Object object) {
         if (object == null) {
@@ -257,7 +254,8 @@ public class Asn1Util {
                 throw new UncheckedException(String.format("无法访问%s的构造方法", writerType.getName()), e);
             }
 
-            writePduMethod.invoke(object, object, writerInstance);
+            Object receiver = java.lang.reflect.Modifier.isStatic(writePduMethod.getModifiers()) ? null : object;
+            writePduMethod.invoke(receiver, object, writerInstance);
 
             byte[] bytes = bufferOut.toByteArray();
 
